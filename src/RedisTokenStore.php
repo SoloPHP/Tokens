@@ -1,0 +1,132 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Solo\Tokens;
+
+use Solo\Tokens\Exception\TokenStoreException;
+use Solo\Tokens\Internal\Arguments;
+use Solo\Tokens\Internal\RedisScripts;
+use Solo\Tokens\Internal\Time;
+
+/**
+ * Tokens in Redis through phpredis, each operation one Lua script on the Redis clock. A token lives at
+ * `$prefix . 'token:' . hash` and expires with itself; `$prefix . 'subject:' . sha1(subject)` lists the
+ * subject's tokens for revokeAll() and drops the expired ones on every issue. The client's OPT_PREFIX
+ * comes before `$prefix`.
+ */
+final readonly class RedisTokenStore implements TokenStore
+{
+    public function __construct(private \Redis $redis, private string $prefix)
+    {
+    }
+
+    #[\Override]
+    public function issue(string $subject, int $ttlSeconds, array $data = []): string
+    {
+        $stored = Arguments::issue($subject, $ttlSeconds, $data);
+        $secret = Secret::generate();
+
+        $this->expectNothing('issue', RedisScripts::ISSUE, [$this->hash($secret), $subject, $stored, $ttlSeconds]);
+
+        return $secret;
+    }
+
+    #[\Override]
+    public function find(#[\SensitiveParameter] string $secret): ?Token
+    {
+        return $this->read('find', RedisScripts::FIND, $secret);
+    }
+
+    #[\Override]
+    public function consume(#[\SensitiveParameter] string $secret): ?Token
+    {
+        return $this->read('consume', RedisScripts::CONSUME, $secret);
+    }
+
+    #[\Override]
+    public function revoke(#[\SensitiveParameter] string $secret): void
+    {
+        $hash = Secret::hash($secret);
+        if ($hash !== null) {
+            $this->expectNothing('revoke', RedisScripts::REVOKE, [$hash]);
+        }
+    }
+
+    #[\Override]
+    public function revokeAll(string $subject): void
+    {
+        Arguments::subject($subject);
+
+        $this->expectNothing('revokeAll', RedisScripts::REVOKE_ALL, [$subject]);
+    }
+
+    private function read(string $operation, string $script, #[\SensitiveParameter] string $secret): ?Token
+    {
+        $hash = Secret::hash($secret);
+        if ($hash === null) {
+            return null;
+        }
+
+        $reply = $this->evaluate($operation, $script, [$hash]);
+        if ($reply === []) {
+            return null;
+        }
+
+        if (
+            !array_is_list($reply)
+            || count($reply) !== 3
+            || !is_string($reply[0]) || $reply[0] === ''
+            || !is_string($reply[1])
+            || !is_int($reply[2]) || $reply[2] < 1
+        ) {
+            throw new TokenStoreException("Unexpected reply from the {$operation} script");
+        }
+
+        return new Token($reply[0], Arguments::data($reply[1]), Time::fromMilliseconds($reply[2]));
+    }
+
+    /** @param list<int|string> $args */
+    private function expectNothing(string $operation, string $script, array $args): void
+    {
+        if ($this->evaluate($operation, $script, $args) !== []) {
+            throw new TokenStoreException("Unexpected reply from the {$operation} script");
+        }
+    }
+
+    /**
+     * @param list<int|string> $args
+     * @return array<mixed>
+     */
+    private function evaluate(string $operation, string $script, array $args): array
+    {
+        try {
+            if ($this->redis->getMode() !== \Redis::ATOMIC) {
+                throw new TokenStoreException('The Redis connection must not be in a transaction or pipeline');
+            }
+            if (
+                $this->redis->getOption(\Redis::OPT_SERIALIZER) !== \Redis::SERIALIZER_NONE
+                || $this->redis->getOption(\Redis::OPT_COMPRESSION) !== \Redis::COMPRESSION_NONE
+            ) {
+                throw new TokenStoreException('The Redis connection must not serialize or compress values');
+            }
+            $clientPrefix = $this->redis->getOption(\Redis::OPT_PREFIX);
+            $prefix = (is_string($clientPrefix) ? $clientPrefix : '') . $this->prefix;
+            $reply = $this->redis->eval($script, [$prefix, ...$args], 0);
+        } catch (\RedisException $e) {
+            throw new TokenStoreException("Redis failed to run the {$operation} script: {$e->getMessage()}", 0, $e);
+        }
+
+        if (!is_array($reply)) {
+            $error = $this->redis->getLastError() ?? 'no error reported';
+            throw new TokenStoreException("The {$operation} script failed: {$error}");
+        }
+
+        return $reply;
+    }
+
+    private function hash(#[\SensitiveParameter] string $secret): string
+    {
+        return Secret::hash($secret) ?? throw new \LogicException('A generated secret must have a hash');
+    }
+}
