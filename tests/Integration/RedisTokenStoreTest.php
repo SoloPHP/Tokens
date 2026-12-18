@@ -142,6 +142,38 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $this->assertSame('wrong type', $this->redis->get($index));
     }
 
+    public function testFailedIndexExpiryDoesNotLeaveAPartialIssue(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 600);
+        $index = $this->indexKey('user-1');
+        // A sorted set accepts fractional scores, but PEXPIREAT requires integer milliseconds.
+        $this->redis->zAdd($index, 8_000_000_000_000.5, 'damaged');
+        $before = $this->redis->zRange($index, 0, -1, true);
+        $expires = $this->expireTime($index);
+
+        $this->assertStoreFails(fn() => $store->issue('user-1', 1200), 'The invalid expiry should prevent issue');
+
+        $this->assertSame($before, $this->redis->zRange($index, 0, -1, true));
+        $this->assertSame($expires, $this->expireTime($index));
+        $this->assertSame([$this->tokenKey($secret)], $this->keys('token:*'));
+        $this->assertNotNull($store->find($secret));
+    }
+
+    public function testConsumingATokenWithAWrongTypeIndexRemovesOnlyTheToken(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 600);
+        $index = $this->indexKey('user-1');
+        $this->redis->set($index, 'wrong type');
+
+        $this->assertStoreFails(fn() => $store->find($secret), 'find() should report the damaged index');
+        $this->assertSame(1, $this->redis->exists($this->tokenKey($secret)));
+        $this->assertStoreFails(fn() => $store->consume($secret), 'consume() should report the damaged index');
+        $this->assertSame(0, $this->redis->exists($this->tokenKey($secret)));
+        $this->assertSame('wrong type', $this->redis->get($index));
+    }
+
     public function testLosingAnIndexCannotLeaveAUsableTokenAfterRevokeAll(): void
     {
         $store = $this->store();

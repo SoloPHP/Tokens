@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 — 2026-12-18
 
 ### Fixed
 
-- Redis rejects tokens with missing or inconsistent subject index entries. A stale entry for another subject no longer causes `revokeAll()` to delete that subject's token.
-- A wrong-type Redis index now stops `issue()` before it writes a token. Removing the longest-lived token updates the index expiry.
+- Redis rejects tokens with missing or inconsistent subject index entries. `consume()` removes a damaged token even when its index key has the wrong Redis type.
+- A malformed index or a Redis permission error during validation stops `issue()` before it writes the new token. Removing the longest-lived token updates the index expiry.
+- `revokeAll()` checks each token's subject before deleting it and reports Redis permission errors. Revocation reads only the subject from each token.
 - Concurrent in-memory consumers can safely share a clock that suspends a PHP fiber.
 
 ### Internal

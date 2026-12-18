@@ -24,6 +24,8 @@ Every `issue()` removes expired entries from the sorted set. When `consume()` or
 
 `find()` and `consume()` check the token's expiry against its score in the subject's set. If Redis evicts that set, `revokeAll()` can no longer locate the old token keys. The store rejects those tokens even if a later `issue()` creates a new set for the same subject. During `revokeAll()`, the script checks each token's subject before deleting it, so a stray entry in one set cannot revoke another subject's token.
 
+If your Redis ACL restricts commands, allow `EVAL` along with `TIME`, `TYPE`, `HMGET`, `HGET`, `HSET`, `PTTL`, `PEXPIREAT`, `DEL`, `ZADD`, `ZREM`, `ZRANGE`, `ZREMRANGEBYSCORE` and `ZSCORE`. Grant access to both token and subject index keys under the store's effective prefix.
+
 The Lua scripts build these keys themselves: `consume()` learns the subject's set only from the token. That is why the store needs a single Redis server, with or without replicas, and not Redis Cluster.
 
 ## Atomicity
@@ -44,7 +46,7 @@ Data is encoded with `JSON_PRESERVE_ZERO_FRACTION`, so `1.0` comes back as a flo
 
 ## Damaged records
 
-A record is damaged if its key holds the wrong Redis type, a field is missing, the subject is empty, the expiry is malformed, the key never expires or its data cannot be decoded into an array. A live token with a missing index entry or a mismatched score is also damaged.
+A record is damaged if its key holds the wrong Redis type, a field is missing, the subject is empty, the expiry is malformed, the key never expires or its data cannot be decoded into an array. A live token is also damaged if its subject index has the wrong Redis type, lacks the token's entry or records a different expiry.
 
 | Operation | Damaged record |
 |---|---|
