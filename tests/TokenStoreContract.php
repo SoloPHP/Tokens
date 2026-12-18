@@ -210,6 +210,17 @@ abstract class TokenStoreContract extends TestCase
         $this->assertSame([], $store->find($store->issue('user-1', 600))?->data);
     }
 
+    public function testDataIsASnapshotOfTheIssuedJson(): void
+    {
+        $store = $this->store();
+        $object = (object) ['id' => 1];
+        $secret = $store->issue('user-1', 600, ['account' => $object]);
+        $object->id = 2;
+
+        $this->assertSame(['account' => ['id' => 1]], $store->find($secret)?->data);
+        $this->assertSame(['account' => ['id' => 1]], $store->consume($secret)?->data);
+    }
+
     /** @param array<mixed> $data */
     #[DataProvider('invalidIssues')]
     public function testAnInvalidIssueIsRefused(string $subject, int $ttlSeconds, array $data): void

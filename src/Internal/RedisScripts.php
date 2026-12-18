@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Solo\Tokens\Internal;
 
 /**
- * ARGV[1] is the key prefix and ARGV[2] the secret's hash or the subject. Keys are built here rather than
- * passed in, because consume() and revoke() learn the subject's index only from the token itself. Times are
- * Unix milliseconds on the Redis clock.
+ * ARGV[1] is the key prefix and ARGV[2] the secret's hash or the subject. Keys are built here because
+ * consume() and revoke() learn the subject's index only from the token itself. Times are Unix
+ * milliseconds on the Redis clock.
  *
  * @internal
  */
@@ -19,77 +19,88 @@ final class RedisScripts
 
         LUA;
 
-    public const string ISSUE = self::NOW . <<<'LUA'
-        local token = ARGV[1] .. 'token:' .. ARGV[2]
-        local index = ARGV[1] .. 'subject:' .. redis.sha1hex(ARGV[3])
-        local expires = string.format('%.0f', now + tonumber(ARGV[5]) * 1000)
-        redis.call('HSET', token, 'subject', ARGV[3], 'data', ARGV[4], 'expires', expires)
-        redis.call('PEXPIREAT', token, expires)
-        redis.call('ZREMRANGEBYSCORE', index, '-inf', now)
-        redis.call('ZADD', index, expires, ARGV[2])
-        local longest = redis.call('ZRANGE', index, -1, -1, 'WITHSCORES')
-        redis.call('PEXPIREAT', index, longest[2])
-        return {}
-        LUA;
-
-    private const string FETCH = self::NOW . <<<'LUA'
-        local token = ARGV[1] .. 'token:' .. ARGV[2]
-        local kind = redis.call('TYPE', token)['ok']
-        if kind == 'none' then
-            return {}
-        end
-        local record = {false, false, false}
-        if kind == 'hash' then
-            record = redis.call('HMGET', token, 'subject', 'data', 'expires')
-        end
-        local damaged = not record[1] or not record[2] or not record[3]
-            or not string.match(record[3], '^%d+$') or redis.call('PTTL', token) < 0
-        local function remove()
-            redis.call('DEL', token)
-            if record[1] then
-                redis.call('ZREM', ARGV[1] .. 'subject:' .. redis.sha1hex(record[1]), ARGV[2])
+    private const string EXPIRE_INDEX = <<<'LUA'
+        local function expireIndex(index)
+            local longest = redis.call('ZRANGE', index, -1, -1, 'WITHSCORES')
+            if longest[2] then
+                redis.call('PEXPIREAT', index, longest[2])
             end
         end
 
         LUA;
 
-    private const string LIVE = <<<'LUA'
-        local expires = tonumber(record[3])
-        if expires <= now then
+    public const string ISSUE = self::NOW . self::EXPIRE_INDEX . <<<'LUA'
+        local token = ARGV[1] .. 'token:' .. ARGV[2]
+        local index = ARGV[1] .. 'subject:' .. redis.sha1hex(ARGV[3])
+        local expires = string.format('%.0f', now + tonumber(ARGV[5]) * 1000)
+
+        -- Redis does not roll back earlier writes when a command fails. Index the hash first.
+        redis.call('ZREMRANGEBYSCORE', index, '-inf', now)
+        redis.call('ZADD', index, expires, ARGV[2])
+        expireIndex(index)
+        redis.call('HSET', token, 'subject', ARGV[3], 'data', ARGV[4], 'expires', expires)
+        redis.call('PEXPIREAT', token, expires)
+        return {}
+        LUA;
+
+    private const string LOOKUP = <<<'LUA'
+        local token = ARGV[1] .. 'token:' .. ARGV[2]
+        local kind = redis.call('TYPE', token).ok
+        if kind == 'none' then
             return {}
         end
 
         LUA;
 
-    public const string FIND = self::FETCH . <<<'LUA'
+    private const string FETCH = self::LOOKUP . self::NOW . <<<'LUA'
+        local subject, data, expires
+        if kind == 'hash' then
+            subject, data, expires = unpack(redis.call('HMGET', token, 'subject', 'data', 'expires'))
+        end
+        local index = subject and ARGV[1] .. 'subject:' .. redis.sha1hex(subject)
+        local damaged = not subject or subject == '' or not data or not expires
+            or not string.match(expires, '^%d+$') or redis.call('PTTL', token) < 0
+        if not damaged and tonumber(expires) <= now then
+            return {}
+        end
+        -- An evicted index must never let a token survive revokeAll().
+        damaged = damaged or redis.call('ZSCORE', index, ARGV[2]) ~= expires
+
+        LUA;
+
+    private const string RESULT = <<<'LUA'
         if damaged then
             return redis.error_reply('Invalid token record')
         end
-
-        LUA . self::LIVE . <<<'LUA'
-        return {record[1], record[2], expires}
+        return {subject, data, tonumber(expires)}
         LUA;
 
-    public const string CONSUME = self::FETCH . <<<'LUA'
-        if damaged then
-            remove()
-            return redis.error_reply('Invalid token record')
+    private const string REMOVE = self::EXPIRE_INDEX . <<<'LUA'
+        redis.call('DEL', token)
+        if index and redis.call('ZREM', index, ARGV[2]) == 1 then
+            expireIndex(index)
         end
 
-        LUA . self::LIVE . <<<'LUA'
-        remove()
-        return {record[1], record[2], expires}
         LUA;
 
-    public const string REVOKE = self::FETCH . <<<'LUA'
-        remove()
-        return {}
-        LUA;
+    public const string FIND = self::FETCH . self::RESULT;
+
+    public const string CONSUME = self::FETCH . self::REMOVE . self::RESULT;
+
+    public const string REVOKE = self::LOOKUP . <<<'LUA'
+        local subject = kind == 'hash' and redis.call('HGET', token, 'subject')
+        local index = subject and ARGV[1] .. 'subject:' .. redis.sha1hex(subject)
+
+        LUA . self::REMOVE . 'return {}';
 
     public const string REVOKE_ALL = <<<'LUA'
         local index = ARGV[1] .. 'subject:' .. redis.sha1hex(ARGV[2])
         for _, hash in ipairs(redis.call('ZRANGE', index, 0, -1)) do
-            redis.call('DEL', ARGV[1] .. 'token:' .. hash)
+            local token = ARGV[1] .. 'token:' .. hash
+            local subject = redis.call('TYPE', token).ok == 'hash' and redis.call('HGET', token, 'subject')
+            if not subject or subject == ARGV[2] then
+                redis.call('DEL', token)
+            end
         end
         redis.call('DEL', index)
         return {}

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\Tokens\Tests\Unit;
 
+use Psr\Clock\ClockInterface;
 use Solo\Tokens\InMemoryTokenStore;
 use Solo\Tokens\Tests\Support\FrozenClock;
 use Solo\Tokens\Tests\TokenStoreContract;
@@ -66,6 +67,41 @@ final class InMemoryTokenStoreTest extends TokenStoreContract
         $this->assertNotNull($store->find($secret));
         $clock->advance(1);
         $this->assertNull($store->find($secret));
+    }
+
+    public function testTheRepeatedHourPreservesElapsedSecondsAndMicroseconds(): void
+    {
+        $start = new \DateTimeImmutable('2026-10-25 02:30:00.123456', new \DateTimeZone('Europe/Kyiv'));
+        $store = new InMemoryTokenStore(new FrozenClock($start));
+
+        $token = $store->find($store->issue('user-1', 7200));
+
+        $this->assertNotNull($token);
+        $this->assertSame(7200, $token->expiresAt->getTimestamp() - $start->getTimestamp());
+        $this->assertSame('123456', $token->expiresAt->format('u'));
+    }
+
+    public function testAClockThatSuspendsCannotLetTwoConsumersTakeOneToken(): void
+    {
+        $clock = new class implements ClockInterface {
+            public function now(): \DateTimeImmutable
+            {
+                if (\Fiber::getCurrent() !== null) {
+                    \Fiber::suspend();
+                }
+
+                return new \DateTimeImmutable();
+            }
+        };
+        $store = new InMemoryTokenStore($clock);
+        $secret = $store->issue('user-1', 60);
+        $consumer = new \Fiber(static fn() => $store->consume($secret));
+
+        $consumer->start();
+        $this->assertNotNull($store->consume($secret));
+        $consumer->resume();
+
+        $this->assertNull($consumer->getReturn());
     }
 
     public function testPurgingRemovesOnlyExpiredTokens(): void

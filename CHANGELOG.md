@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Redis rejects tokens with missing or inconsistent subject index entries. A stale entry for another subject no longer causes `revokeAll()` to delete that subject's token.
+- A wrong-type Redis index now stops `issue()` before it writes a token. Removing the longest-lived token updates the index expiry.
+- Concurrent in-memory consumers can safely share a clock that suspends a PHP fiber.
+
+### Internal
+
+- Both stores use the same typed record and JSON conversion. Public signatures and Redis keys and values are unchanged.
+- Redis scripts now also use `ZSCORE` and `HGET`. Include both commands if your Redis ACL restricts script access.
+- Updated PHP_CodeSniffer, the test container's Redis extension and Vite for the documentation site.
+
 ## 1.0.0 — 2026-11-04
 
 ### Added

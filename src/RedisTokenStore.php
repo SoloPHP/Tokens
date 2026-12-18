@@ -7,7 +7,7 @@ namespace Solo\Tokens;
 use Solo\Tokens\Exception\TokenStoreException;
 use Solo\Tokens\Internal\Arguments;
 use Solo\Tokens\Internal\RedisScripts;
-use Solo\Tokens\Internal\Time;
+use Solo\Tokens\Internal\TokenRecord;
 
 /**
  * Tokens in Redis through phpredis, each operation one Lua script on the Redis clock. A token lives at
@@ -24,10 +24,12 @@ final readonly class RedisTokenStore implements TokenStore
     #[\Override]
     public function issue(string $subject, int $ttlSeconds, array $data = []): string
     {
-        $stored = Arguments::issue($subject, $ttlSeconds, $data);
+        Arguments::issue($subject, $ttlSeconds);
+        $stored = TokenRecord::encodeData($data);
         $secret = Secret::generate();
+        $hash = Secret::hash($secret) ?? throw new \LogicException('A generated secret must have a hash');
 
-        $this->expectNothing('issue', RedisScripts::ISSUE, [$this->hash($secret), $subject, $stored, $ttlSeconds]);
+        $this->expectNothing('issue', RedisScripts::ISSUE, [$hash, $subject, $stored, $ttlSeconds]);
 
         return $secret;
     }
@@ -83,7 +85,7 @@ final readonly class RedisTokenStore implements TokenStore
             throw new TokenStoreException("Unexpected reply from the {$operation} script");
         }
 
-        return new Token($reply[0], Arguments::data($reply[1]), Time::fromMilliseconds($reply[2]));
+        return (new TokenRecord($reply[0], $reply[1], $this->expiresAt($reply[2])))->toToken();
     }
 
     /** @param list<int|string> $args */
@@ -125,8 +127,10 @@ final readonly class RedisTokenStore implements TokenStore
         return $reply;
     }
 
-    private function hash(#[\SensitiveParameter] string $secret): string
+    private function expiresAt(int $milliseconds): \DateTimeImmutable
     {
-        return Secret::hash($secret) ?? throw new \LogicException('A generated secret must have a hash');
+        $timestamp = sprintf('@%d.%03d', intdiv($milliseconds, 1000), $milliseconds % 1000);
+
+        return (new \DateTimeImmutable($timestamp))->setTimezone(new \DateTimeZone(date_default_timezone_get()));
     }
 }

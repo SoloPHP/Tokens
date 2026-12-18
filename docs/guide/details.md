@@ -20,7 +20,9 @@ This page explains how the stores keep their promises and where their limits are
 
 When the client has `OPT_PREFIX` set, it comes before `{prefix}`. The secret itself appears in no key and no value.
 
-Every `issue()` removes the subject's ended tokens from its sorted set, so the set of an active subject stays as large as its live tokens. `consume()` and `revoke()` remove the token from the set as well.
+Every `issue()` removes expired entries from the sorted set. When `consume()` or `revoke()` removes a token, the set's expiry follows the longest remaining token. Redis deletes the set when it becomes empty.
+
+`find()` and `consume()` check the token's expiry against its score in the subject's set. If Redis evicts that set, `revokeAll()` can no longer locate the old token keys. The store rejects those tokens even if a later `issue()` creates a new set for the same subject. During `revokeAll()`, the script checks each token's subject before deleting it, so a stray entry in one set cannot revoke another subject's token.
 
 The Lua scripts build these keys themselves: `consume()` learns the subject's set only from the token. That is why the store needs a single Redis server, with or without replicas, and not Redis Cluster.
 
@@ -42,7 +44,7 @@ Data is encoded with `JSON_PRESERVE_ZERO_FRACTION`, so `1.0` comes back as a flo
 
 ## Damaged records
 
-A record is damaged when its key holds another Redis type, a field is missing, the end is not a number, the key never expires or the data is not JSON. Such a record can only come from outside the store, and each operation answers it in one way:
+A record is damaged if its key holds the wrong Redis type, a field is missing, the subject is empty, the expiry is malformed, the key never expires or its data cannot be decoded into an array. A live token with a missing index entry or a mismatched score is also damaged.
 
 | Operation | Damaged record |
 |---|---|

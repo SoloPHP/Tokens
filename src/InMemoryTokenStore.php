@@ -7,7 +7,7 @@ namespace Solo\Tokens;
 use Psr\Clock\ClockInterface;
 use Solo\Tokens\Internal\Arguments;
 use Solo\Tokens\Internal\SystemClock;
-use Solo\Tokens\Internal\Time;
+use Solo\Tokens\Internal\TokenRecord;
 
 /**
  * Tokens in this object's memory, for tests and single-process tools. The contract is the one
@@ -17,7 +17,7 @@ final class InMemoryTokenStore implements TokenStore
 {
     private const int MIN_PURGE_INTERVAL = 100;
 
-    /** @var array<string, array{subject: string, data: string, expiresAt: \DateTimeImmutable}> */
+    /** @var array<string, TokenRecord> */
     private array $tokens = [];
 
     private int $issuesUntilPurge = self::MIN_PURGE_INTERVAL;
@@ -29,7 +29,8 @@ final class InMemoryTokenStore implements TokenStore
     #[\Override]
     public function issue(string $subject, int $ttlSeconds, array $data = []): string
     {
-        $stored = Arguments::issue($subject, $ttlSeconds, $data);
+        Arguments::issue($subject, $ttlSeconds);
+        $stored = TokenRecord::encodeData($data);
         $now = $this->clock->now();
 
         if (--$this->issuesUntilPurge === 0) {
@@ -38,11 +39,8 @@ final class InMemoryTokenStore implements TokenStore
 
         $secret = Secret::generate();
         $hash = Secret::hash($secret) ?? throw new \LogicException('A generated secret must have a hash');
-        $this->tokens[$hash] = [
-            'subject' => $subject,
-            'data' => $stored,
-            'expiresAt' => Time::after($now, $ttlSeconds * 1000),
-        ];
+        $expiresAt = $now->add(new \DateInterval("PT{$ttlSeconds}S"));
+        $this->tokens[$hash] = new TokenRecord($subject, $stored, $expiresAt);
 
         return $secret;
     }
@@ -50,23 +48,13 @@ final class InMemoryTokenStore implements TokenStore
     #[\Override]
     public function find(#[\SensitiveParameter] string $secret): ?Token
     {
-        $hash = $this->liveHash($secret);
-
-        return $hash === null ? null : $this->token($this->tokens[$hash]);
+        return $this->read($secret, consume: false);
     }
 
     #[\Override]
     public function consume(#[\SensitiveParameter] string $secret): ?Token
     {
-        $hash = $this->liveHash($secret);
-        if ($hash === null) {
-            return null;
-        }
-
-        $record = $this->tokens[$hash];
-        unset($this->tokens[$hash]);
-
-        return $this->token($record);
+        return $this->read($secret, consume: true);
     }
 
     #[\Override]
@@ -83,7 +71,11 @@ final class InMemoryTokenStore implements TokenStore
     {
         Arguments::subject($subject);
 
-        $this->tokens = array_filter($this->tokens, static fn(array $record): bool => $record['subject'] !== $subject);
+        foreach ($this->tokens as $hash => $token) {
+            if ($token->subject === $subject) {
+                unset($this->tokens[$hash]);
+            }
+        }
     }
 
     /**
@@ -94,32 +86,36 @@ final class InMemoryTokenStore implements TokenStore
         return $this->removeExpired($this->clock->now());
     }
 
-    private function liveHash(#[\SensitiveParameter] string $secret): ?string
+    private function read(#[\SensitiveParameter] string $secret, bool $consume): ?Token
     {
         $hash = Secret::hash($secret);
-        if ($hash === null || !isset($this->tokens[$hash])) {
+        if ($hash === null) {
             return null;
         }
 
-        if ($this->tokens[$hash]['expiresAt'] <= $this->clock->now()) {
+        // A user-supplied clock may yield. Keep the lookup and removal together.
+        $now = $this->clock->now();
+        $token = $this->tokens[$hash] ?? null;
+        if ($token === null) {
+            return null;
+        }
+
+        $expired = $token->expiresAt <= $now;
+        if ($expired || $consume) {
             unset($this->tokens[$hash]);
-
-            return null;
         }
 
-        return $hash;
-    }
-
-    /** @param array{subject: string, data: string, expiresAt: \DateTimeImmutable} $record */
-    private function token(array $record): Token
-    {
-        return new Token($record['subject'], Arguments::data($record['data']), $record['expiresAt']);
+        return $expired ? null : $token->toToken();
     }
 
     private function removeExpired(\DateTimeImmutable $now): int
     {
         $before = count($this->tokens);
-        $this->tokens = array_filter($this->tokens, static fn(array $record): bool => $record['expiresAt'] > $now);
+        foreach ($this->tokens as $hash => $token) {
+            if ($token->expiresAt <= $now) {
+                unset($this->tokens[$hash]);
+            }
+        }
 
         // Space full scans by the number of live tokens so the amortized cost per issue stays constant.
         $this->issuesUntilPurge = max(self::MIN_PURGE_INTERVAL, count($this->tokens));
