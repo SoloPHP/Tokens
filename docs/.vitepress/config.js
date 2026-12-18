@@ -1,6 +1,13 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vitepress'
 
 const description = 'Tokens for reset links, invitations and sessions: random secrets stored only as hashes, in Redis or in memory.'
+const changelog = readFileSync(new URL('../../CHANGELOG.md', import.meta.url), 'utf8')
+const version = changelog.match(/^## (\d+\.\d+\.\d+) — /m)?.[1]
+if (!version) {
+  throw new Error('No released version found in CHANGELOG.md')
+}
+const releaseTag = `v${version}`
 
 export default defineConfig({
   title: 'Solo Tokens',
@@ -22,7 +29,7 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/' },
       { text: 'API', link: '/guide/api' },
       { text: 'Details', link: '/guide/details' },
-      { text: 'v1.0.0', link: 'https://github.com/SoloPHP/Tokens/releases' },
+      { text: releaseTag, link: `https://github.com/SoloPHP/Tokens/releases/tag/${releaseTag}` },
     ],
 
     sidebar: [
