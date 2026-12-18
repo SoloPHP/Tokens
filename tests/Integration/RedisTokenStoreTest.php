@@ -63,7 +63,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
                 $subject = $this->redis->hGet($key, 'subject');
                 $this->assertIsString($subject);
                 $hash = substr($key, strlen($this->prefix . 'token:'));
-                $this->redis->zAdd($this->prefix . 'subject:' . sha1($subject), $expires, $hash);
+                $this->redis->zAdd($this->indexKey($subject), $expires, $hash);
                 $this->redis->hSet($key, 'expires', (string) $expires);
                 $this->redis->pExpireAt($key, $expires);
             } else {
@@ -80,9 +80,8 @@ final class RedisTokenStoreTest extends TokenStoreContract
     public function testOnlyTheHashOfTheSecretIsStored(): void
     {
         $secret = $this->store()->issue('user-1', 600, ['email' => 'a@example.com']);
-        $hash = Secret::hash($secret);
 
-        $this->assertSame([$this->prefix . 'token:' . $hash], $this->keys('token:*'));
+        $this->assertSame([$this->tokenKey($secret)], $this->keys('token:*'));
         foreach ($this->keys('*') as $key) {
             $this->assertStringNotContainsString($secret, $key);
             $stored = $this->redis->type($key) === \Redis::REDIS_HASH
@@ -97,7 +96,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
     {
         $secret = $this->store()->issue('user-1', 600);
 
-        $left = $this->redis->pttl($this->prefix . 'token:' . Secret::hash($secret));
+        $left = $this->redis->pttl($this->tokenKey($secret));
 
         $this->assertIsInt($left);
         $this->assertGreaterThan(599_000, $left);
@@ -107,7 +106,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
     public function testTheSubjectIndexLastsAsLongAsItsLongestToken(): void
     {
         $store = $this->store();
-        $index = $this->prefix . 'subject:' . sha1('user-1');
+        $index = $this->indexKey('user-1');
 
         $store->issue('user-1', 100);
         $store->issue('user-1', 50);
@@ -120,34 +119,24 @@ final class RedisTokenStoreTest extends TokenStoreContract
     public function testRemovingTheLongestTokenShortensTheIndexLifetime(): void
     {
         $store = $this->store();
-        $index = $this->prefix . 'subject:' . sha1('user-1');
+        $index = $this->indexKey('user-1');
         $first = $store->issue('user-1', 60);
         $second = $store->issue('user-1', 120);
         $third = $store->issue('user-1', 600);
 
         $store->revoke($third);
-        $this->assertSame(
-            $this->expireTime($this->prefix . 'token:' . Secret::hash($second)),
-            $this->expireTime($index),
-        );
+        $this->assertSame($this->expireTime($this->tokenKey($second)), $this->expireTime($index));
 
         $store->consume($second);
-        $this->assertSame(
-            $this->expireTime($this->prefix . 'token:' . Secret::hash($first)),
-            $this->expireTime($index),
-        );
+        $this->assertSame($this->expireTime($this->tokenKey($first)), $this->expireTime($index));
     }
 
     public function testAnInvalidIndexDoesNotLeaveATokenAfterFailedIssue(): void
     {
-        $index = $this->prefix . 'subject:' . sha1('user-1');
+        $index = $this->indexKey('user-1');
         $this->redis->set($index, 'wrong type');
 
-        try {
-            $this->store()->issue('user-1', 600);
-            $this->fail('A damaged index should prevent issue');
-        } catch (TokenStoreException) {
-        }
+        $this->assertStoreFails(fn() => $this->store()->issue('user-1', 600), 'A damaged index should prevent issue');
 
         $this->assertSame([], $this->keys('token:*'));
         $this->assertSame('wrong type', $this->redis->get($index));
@@ -157,22 +146,14 @@ final class RedisTokenStoreTest extends TokenStoreContract
     {
         $store = $this->store();
         $secret = $store->issue('user-1', 600);
-        $this->redis->del($this->prefix . 'subject:' . sha1('user-1'));
+        $this->redis->del($this->indexKey('user-1'));
         $store->revokeAll('user-1');
         $fresh = $store->issue('user-1', 600);
 
-        try {
-            $store->find($secret);
-            $this->fail('An unindexed token should be reported');
-        } catch (TokenStoreException) {
-        }
-        $this->assertSame(1, $this->redis->exists($this->prefix . 'token:' . Secret::hash($secret)));
+        $this->assertStoreFails(fn() => $store->find($secret), 'An unindexed token should be reported');
+        $this->assertSame(1, $this->redis->exists($this->tokenKey($secret)));
 
-        try {
-            $store->consume($secret);
-            $this->fail('An unindexed token should be reported');
-        } catch (TokenStoreException) {
-        }
+        $this->assertStoreFails(fn() => $store->consume($secret), 'An unindexed token should be reported');
         $this->assertNull($store->find($secret));
         $this->assertNotNull($store->find($fresh));
     }
@@ -181,7 +162,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
     {
         $store = $this->store();
         $secret = $store->issue('user-1', 600);
-        $this->redis->hSet($this->prefix . 'token:' . Secret::hash($secret), 'subject', 'user-2');
+        $this->redis->hSet($this->tokenKey($secret), 'subject', 'user-2');
 
         $this->expectException(TokenStoreException::class);
         $store->find($secret);
@@ -191,7 +172,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
     {
         $store = $this->store();
         $secret = $store->issue('user-1', 600);
-        $this->redis->hIncrBy($this->prefix . 'token:' . Secret::hash($secret), 'expires', 1);
+        $this->redis->hIncrBy($this->tokenKey($secret), 'expires', 1);
 
         $this->expectException(TokenStoreException::class);
         $store->find($secret);
@@ -202,7 +183,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $store = $this->store();
         $secret = $store->issue('user-1', 600);
         $other = $store->issue('user-2', 600);
-        $index = $this->prefix . 'subject:' . sha1('user-1');
+        $index = $this->indexKey('user-1');
         $this->redis->zAdd($index, $this->redisNow() + 600_000, Secret::hash($other));
 
         $store->revokeAll('user-1');
@@ -222,24 +203,21 @@ final class RedisTokenStoreTest extends TokenStoreContract
 
         $this->assertSame(
             [Secret::hash($kept)],
-            $this->redis->zRange($this->prefix . 'subject:' . sha1('user-1'), 0, -1),
+            $this->redis->zRange($this->indexKey('user-1'), 0, -1),
         );
     }
 
     public function testExpiredTokensLeaveTheSubjectIndexOnTheNextIssue(): void
     {
         $store = $this->store();
-        $index = $this->prefix . 'subject:' . sha1('user-1');
+        $index = $this->indexKey('user-1');
         $kept = $store->issue('user-1', 60);
         $this->redis->zAdd($index, $this->redisNow() - 1, Secret::hash(Secret::generate()));
 
         $live = $store->issue('user-1', 600);
 
         $this->assertSame([Secret::hash($kept), Secret::hash($live)], $this->redis->zRange($index, 0, -1));
-        $this->assertSame(
-            $this->expireTime($this->prefix . 'token:' . Secret::hash($live)),
-            $this->expireTime($index),
-        );
+        $this->assertSame($this->expireTime($this->tokenKey($live)), $this->expireTime($index));
     }
 
     public function testExpiresAtIsTheMomentRedisEndsTheToken(): void
@@ -252,7 +230,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
 
         $this->assertNotNull($token);
         $this->assertSame(
-            $this->expireTime($this->prefix . 'token:' . Secret::hash($secret)),
+            $this->expireTime($this->tokenKey($secret)),
             (int) $token->expiresAt->format('Uv'),
         );
         $this->assertSame(date_default_timezone_get(), $token->expiresAt->getTimezone()->getName());
@@ -263,6 +241,18 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $store = $this->store();
         $store->issue('user-1', 600);
         $store->issue('user-1', 600);
+
+        $store->revokeAll('user-1');
+
+        $this->assertSame([], $this->keys('*'));
+    }
+
+    public function testRevokingAllRemovesDamagedKeysAndLiveTokens(): void
+    {
+        $store = $this->store();
+        $damaged = $store->issue('user-1', 600);
+        $store->issue('user-1', 600);
+        $this->redis->set($this->tokenKey($damaged), 'wrong type', ['EX' => 60]);
 
         $store->revokeAll('user-1');
 
@@ -287,7 +277,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
 
         $this->assertNotNull($store->find($secret));
         $this->redis->setOption(\Redis::OPT_PREFIX, '');
-        $this->assertSame(1, $this->redis->exists('client:' . $this->prefix . 'token:' . Secret::hash($secret)));
+        $this->assertSame(1, $this->redis->exists('client:' . $this->tokenKey($secret)));
 
         $this->redis->setOption(\Redis::OPT_PREFIX, 'client:');
         $store->revokeAll('user-1');
@@ -299,20 +289,12 @@ final class RedisTokenStoreTest extends TokenStoreContract
     public function testADamagedRecordIsReported(array $record, bool $expiring): void
     {
         $secret = $this->insertDamagedRecord($record, $expiring);
-        $key = $this->prefix . 'token:' . Secret::hash($secret);
+        $key = $this->tokenKey($secret);
 
-        try {
-            $this->store()->find($secret);
-            $this->fail('find() should report the damaged record');
-        } catch (TokenStoreException) {
-        }
+        $this->assertStoreFails(fn() => $this->store()->find($secret), 'find() should report the damaged record');
         $this->assertSame(1, $this->redis->exists($key), 'find() leaves it');
 
-        try {
-            $this->store()->consume($secret);
-            $this->fail('consume() should report the damaged record');
-        } catch (TokenStoreException) {
-        }
+        $this->assertStoreFails(fn() => $this->store()->consume($secret), 'consume() should report the damaged record');
         $this->assertSame(0, $this->redis->exists($key), 'consume() removes it');
     }
 
@@ -321,7 +303,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
     public function testRevokingADamagedRecordRemovesIt(array $record, bool $expiring): void
     {
         $secret = $this->insertDamagedRecord($record, $expiring);
-        $key = $this->prefix . 'token:' . Secret::hash($secret);
+        $key = $this->tokenKey($secret);
 
         $this->store()->revoke($secret);
 
@@ -333,14 +315,14 @@ final class RedisTokenStoreTest extends TokenStoreContract
     {
         $secret = Secret::generate();
         $hash = Secret::hash($secret);
-        $key = $this->prefix . 'token:' . $hash;
+        $key = $this->tokenKey($secret);
         $this->redis->hMSet($key, $record);
         if ($expiring) {
             $this->redis->expire($key, 60);
         }
         // A missing index entry must not mask a broken field or invalid JSON.
         if (isset($record['subject'], $record['expires']) && is_numeric($record['expires'])) {
-            $index = $this->prefix . 'subject:' . sha1($record['subject']);
+            $index = $this->indexKey($record['subject']);
             $this->redis->zAdd($index, (int) $record['expires'], $hash);
         }
 
@@ -370,39 +352,16 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $this->store()->issue('user-1', 600);
     }
 
-    public function testConsumingADamagedRecordRemovesItAndReportsIt(): void
-    {
-        $secret = $this->store()->issue('user-1', 60);
-        $key = $this->prefix . 'token:' . Secret::hash($secret);
-        $this->redis->hSet($key, 'data', 'not json');
-
-        try {
-            $this->store()->consume($secret);
-            $this->fail('The damaged record should be reported');
-        } catch (TokenStoreException) {
-        }
-
-        $this->assertSame(0, $this->redis->exists($key));
-    }
-
     public function testAKeyOfAnotherTypeIsReportedByFindAndRemovedByConsumeAndRevoke(): void
     {
         $secret = Secret::generate();
-        $key = $this->prefix . 'token:' . Secret::hash($secret);
+        $key = $this->tokenKey($secret);
         $this->redis->set($key, 'x', ['EX' => 60]);
 
-        try {
-            $this->store()->find($secret);
-            $this->fail('find() should report the damaged record');
-        } catch (TokenStoreException) {
-        }
+        $this->assertStoreFails(fn() => $this->store()->find($secret), 'find() should report the damaged record');
         $this->assertSame(1, $this->redis->exists($key), 'find() leaves it');
 
-        try {
-            $this->store()->consume($secret);
-            $this->fail('consume() should report the damaged record');
-        } catch (TokenStoreException) {
-        }
+        $this->assertStoreFails(fn() => $this->store()->consume($secret), 'consume() should report the damaged record');
         $this->assertSame(0, $this->redis->exists($key), 'consume() removes it');
 
         $this->redis->sAdd($key, 'x');
@@ -444,6 +403,28 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $this->assertSame(1, $consumed);
     }
 
+    /** @param \Closure(): mixed $operation */
+    private function assertStoreFails(\Closure $operation, string $message): void
+    {
+        try {
+            $operation();
+        } catch (TokenStoreException) {
+            return;
+        }
+
+        $this->fail($message);
+    }
+
+    private function tokenKey(string $secret): string
+    {
+        return $this->prefix . 'token:' . Secret::hash($secret);
+    }
+
+    private function indexKey(string $subject): string
+    {
+        return $this->prefix . 'subject:' . sha1($subject);
+    }
+
     private function redisNow(): int
     {
         $time = $this->redis->time();
@@ -454,8 +435,9 @@ final class RedisTokenStoreTest extends TokenStoreContract
 
     private function expireTime(string $key): int
     {
-        $time = $this->redis->rawCommand('PEXPIRETIME', $key);
+        $time = $this->redis->pexpiretime($key);
         $this->assertIsInt($time);
+        $this->assertGreaterThan(0, $time, "Expected an expiring Redis key: {$key}");
 
         return $time;
     }

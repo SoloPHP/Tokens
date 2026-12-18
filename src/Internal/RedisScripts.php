@@ -52,12 +52,18 @@ final class RedisScripts
 
         LUA;
 
+    private const string TOKEN_INDEX = <<<'LUA'
+        local index = subject and ARGV[1] .. 'subject:' .. redis.sha1hex(subject)
+
+        LUA;
+
     private const string FETCH = self::LOOKUP . self::NOW . <<<'LUA'
         local subject, data, expires
         if kind == 'hash' then
             subject, data, expires = unpack(redis.call('HMGET', token, 'subject', 'data', 'expires'))
         end
-        local index = subject and ARGV[1] .. 'subject:' .. redis.sha1hex(subject)
+
+        LUA . self::TOKEN_INDEX . <<<'LUA'
         local damaged = not subject or subject == '' or not data or not expires
             or not string.match(expires, '^%d+$') or redis.call('PTTL', token) < 0
         if not damaged and tonumber(expires) <= now then
@@ -89,15 +95,21 @@ final class RedisScripts
 
     public const string REVOKE = self::LOOKUP . <<<'LUA'
         local subject = kind == 'hash' and redis.call('HGET', token, 'subject')
-        local index = subject and ARGV[1] .. 'subject:' .. redis.sha1hex(subject)
 
-        LUA . self::REMOVE . 'return {}';
+        LUA . self::TOKEN_INDEX . self::REMOVE . 'return {}';
 
     public const string REVOKE_ALL = <<<'LUA'
         local index = ARGV[1] .. 'subject:' .. redis.sha1hex(ARGV[2])
         for _, hash in ipairs(redis.call('ZRANGE', index, 0, -1)) do
             local token = ARGV[1] .. 'token:' .. hash
-            local subject = redis.call('TYPE', token).ok == 'hash' and redis.call('HGET', token, 'subject')
+            local subject = redis.pcall('HGET', token, 'subject')
+            if type(subject) == 'table' then
+                -- Only a wrong key type identifies a damaged token. Propagate ACL and other errors.
+                if not string.match(subject.err, '^WRONGTYPE ') then
+                    return subject
+                end
+                subject = false
+            end
             if not subject or subject == ARGV[2] then
                 redis.call('DEL', token)
             end
