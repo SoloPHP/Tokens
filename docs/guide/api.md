@@ -1,12 +1,12 @@
 # Public API reference
 
-This reference describes Solo Tokens 1.0: PHP 8.3+, `psr/clock` 1.0 and the `Solo\Tokens` namespace. [Getting started](index.md) walks through the setup, and [Behavior in detail](details.md) explains the rules below.
+Solo Tokens 2.0 requires PHP 8.3+ and `psr/clock` 1.x. All types below live under `Solo\Tokens`. See [Getting started](index.md) for examples and [Upgrading from 1.x](index.md#upgrade) for the interface change.
 
-The public API consists of six types. The stores and `Token` are `final`; behavior is extended by implementing `TokenStore`, not by inheritance. Every parameter that carries a secret is marked `#[\SensitiveParameter]`. Exception messages are not part of the compatibility promise.
+The built-in stores and `Token` are `final`. Implement `TokenStore` to supply your own storage. The built-in stores mark secret parameters with `#[\SensitiveParameter]`. Use exception types for error handling. Messages may change.
 
 | Type | Role |
 |---|---|
-| `TokenStore` | Tokens of one kind: issue, find, consume and revoke |
+| `TokenStore` | Tokens of one kind: issue, find, extend, consume and revoke |
 | `RedisTokenStore` | The store every process shares, on Redis through phpredis |
 | `InMemoryTokenStore` | The same contract in process memory, for tests and single-process tools |
 | `Token` | What a store knows about a live token |
@@ -33,6 +33,18 @@ public function find(string $secret): ?Token
 ```
 
 The live token behind `$secret`, which stays usable, or `null` when there is none or the value cannot be a secret. Throws `TokenStoreException` when the store fails or the token's record is damaged; a damaged record stays in place.
+
+### extend() {#extend}
+
+```php
+public function extend(string $secret, int $ttlSeconds): ?Token
+```
+
+Added in 2.0. For a live token, returns a token with `expiresAt = max(current expiry, store time + ttlSeconds)`. The secret, subject and data stay the same. Calling `extend()` with a shorter lifetime leaves the later expiry intact.
+
+Returns `null` for a malformed secret or if the token is already missing, expired, consumed or revoked when the store checks it for renewal. If renewal completes first, a later revocation still removes the token. See [concurrent operations](details.md#atomicity).
+
+The lifetime must be between `1` and `2_147_483_647` seconds. The store validates it before looking up the secret and throws `InvalidArgumentException` for an invalid value. A failed store operation or damaged record raises `TokenStoreException`. A damaged record keeps its expiry.
 
 ### consume()
 
@@ -64,7 +76,7 @@ Ends every token issued for `$subject`. A subject without tokens is ignored. Thr
 public function __construct(\Redis $redis, string $prefix)
 ```
 
-Keeps tokens in Redis through phpredis. Each operation is one Lua script, run on the Redis clock. The connection must be in its normal, immediate mode, without `OPT_SERIALIZER` or `OPT_COMPRESSION`; a client `OPT_PREFIX` comes before `$prefix`. Requires Redis 5.0 or later, on a single server with or without replicas, not Redis Cluster. See [Storage on Redis](details.md#storage-on-redis).
+Uses phpredis and the Redis clock. A successful `extend()` uses one read for JSON validation and one atomic update. All other operations take at most one Lua call. Use immediate execution with serialization and compression disabled. The client `OPT_PREFIX` comes before `$prefix`. Requires a single Redis 5.0+ server, optionally with replicas. Redis Cluster is unsupported. See [Storage on Redis](details.md#storage-on-redis).
 
 ## InMemoryTokenStore
 
@@ -86,7 +98,7 @@ final readonly class Token
         public string $subject,
         public array $data,
         public \DateTimeImmutable $expiresAt,
-    )
+    ) {}
 }
 ```
 

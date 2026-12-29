@@ -147,6 +147,123 @@ abstract class TokenStoreContract extends TestCase
         $this->assertNull($store->consume($consumed));
     }
 
+    public function testExtendingKeepsTheTokenLongerUnderTheSameSecret(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 5, ['role' => 3]);
+
+        $extended = $store->extend($secret, 600);
+
+        $this->assertNotNull($extended);
+        $this->assertSame('user-1', $extended->subject);
+        $this->assertSame(['role' => 3], $extended->data);
+        $this->assertExpiresIn(600, $extended);
+        $this->assertEquals($extended, $store->find($secret));
+
+        $this->elapse(10);
+        $this->assertNotNull($store->find($secret));
+    }
+
+    public function testAnExtendedTokenStillEnds(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 5);
+        $store->extend($secret, 60);
+        $this->elapse(60);
+
+        $this->assertNull($store->find($secret));
+        $this->assertNull($store->extend($secret, 60));
+        $this->assertNull($store->find($secret));
+    }
+
+    public function testExtendingNeverShortensAToken(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 600);
+        $issued = $store->find($secret);
+
+        $this->assertEquals($issued, $store->extend($secret, 60));
+        $this->assertEquals($issued, $store->find($secret));
+    }
+
+    public function testExtendingLeavesTheOtherTokensAlone(): void
+    {
+        $store = $this->store();
+        $extended = $store->issue('user-1', 60);
+        $same = $store->issue('user-1', 60);
+        $other = $store->issue('user-2', 60);
+
+        $store->extend($extended, 600);
+        $this->elapse(60);
+
+        $this->assertNotNull($store->find($extended));
+        $this->assertNull($store->find($same));
+        $this->assertNull($store->find($other));
+    }
+
+    public function testAnEndedTokenCannotBeExtended(): void
+    {
+        $store = $this->store();
+        $consumed = $store->issue('user-1', 600);
+        $revoked = $store->issue('user-1', 600);
+        $revokedWithAll = $store->issue('user-1', 600);
+        $store->consume($consumed);
+        $store->revoke($revoked);
+        $store->revokeAll('user-1');
+
+        foreach ([$consumed, $revoked, $revokedWithAll] as $secret) {
+            $this->assertNull($store->extend($secret, 1200));
+            $this->assertNull($store->find($secret));
+        }
+    }
+
+    public function testAnExtendedTokenCanBeRevokedAndConsumed(): void
+    {
+        $store = $this->store();
+        $secrets = [];
+        for ($i = 0; $i < 3; $i++) {
+            $secrets[$i] = $store->issue('user-1', 60);
+            $store->extend($secrets[$i], 600);
+        }
+
+        $store->revoke($secrets[0]);
+        $this->assertNull($store->find($secrets[0]));
+
+        $this->assertNotNull($store->consume($secrets[1]));
+        $this->assertNull($store->find($secrets[1]));
+
+        $store->revokeAll('user-1');
+        $this->assertNull($store->find($secrets[2]));
+    }
+
+    #[DataProvider('invalidLifetimes')]
+    public function testAnInvalidExtensionIsRefused(int $ttlSeconds): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 600);
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        $store->extend($secret, $ttlSeconds);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function invalidLifetimes(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'negative' => [-1];
+        yield 'too long' => [2_147_483_648];
+    }
+
+    public function testATokenCanBeExtendedToTheLongestLifetime(): void
+    {
+        $store = $this->store();
+        $extended = $store->extend($store->issue('user-1', 600), 2_147_483_647);
+
+        $this->assertNotNull($extended);
+        $this->assertExpiresIn(2_147_483_647, $extended);
+    }
+
     #[DataProvider('malformedSecrets')]
     public function testAMalformedSecretFindsNothing(string $secret): void
     {
@@ -156,6 +273,7 @@ abstract class TokenStoreContract extends TestCase
         $store->revoke($secret);
 
         $this->assertNull($store->find($secret));
+        $this->assertNull($store->extend($secret, 600));
         $this->assertNull($store->consume($secret));
     }
 
@@ -181,6 +299,8 @@ abstract class TokenStoreContract extends TestCase
 
         $store->revoke($unknown);
 
+        $this->assertNull($store->find($unknown));
+        $this->assertNull($store->extend($unknown, 600));
         $this->assertNull($store->find($unknown));
         $this->assertNull($store->consume($unknown));
     }

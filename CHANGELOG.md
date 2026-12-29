@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.0 — 2026-12-29
+
+### Breaking change
+
+- `TokenStore` now requires `extend(string $secret, int $ttlSeconds): ?Token`. Add it to custom stores, decorators and test doubles before upgrading. Both built-in stores implement it.
+
+### Added
+
+- `extend()` renews a live token under the same secret. Its expiry becomes the later of the current expiry and the store's current time plus the requested lifetime.
+- A missing, expired, consumed or revoked token returns `null`. A concurrent extension cannot undo a revocation. Use `find()` for checks that should leave the expiry unchanged.
+
+### Compatibility
+
+- Existing calls to `issue()`, `find()`, `consume()`, `revoke()` and `revokeAll()` keep their behavior.
+- Redis keys and stored values retain the 1.x format. Keep the same prefix to continue using existing tokens without migration.
+- A successful Redis extension uses two calls. PHP validates the stored JSON, then one Lua script checks the live record and updates the expiry. The script uses the same Redis permissions as 1.0.1.
+
 ## 1.0.1 — 2026-12-18
 
 ### Fixed

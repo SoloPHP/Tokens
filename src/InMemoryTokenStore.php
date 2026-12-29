@@ -39,8 +39,7 @@ final class InMemoryTokenStore implements TokenStore
 
         $secret = Secret::generate();
         $hash = Secret::hash($secret) ?? throw new \LogicException('A generated secret must have a hash');
-        $expiresAt = $now->add(new \DateInterval("PT{$ttlSeconds}S"));
-        $this->tokens[$hash] = new TokenRecord($subject, $stored, $expiresAt);
+        $this->tokens[$hash] = new TokenRecord($subject, $stored, self::endAfter($now, $ttlSeconds));
 
         return $secret;
     }
@@ -48,7 +47,15 @@ final class InMemoryTokenStore implements TokenStore
     #[\Override]
     public function find(#[\SensitiveParameter] string $secret): ?Token
     {
-        return $this->read($secret, consume: false);
+        return $this->read($secret);
+    }
+
+    #[\Override]
+    public function extend(#[\SensitiveParameter] string $secret, int $ttlSeconds): ?Token
+    {
+        Arguments::lifetime($ttlSeconds);
+
+        return $this->read($secret, extendBy: $ttlSeconds);
     }
 
     #[\Override]
@@ -86,15 +93,20 @@ final class InMemoryTokenStore implements TokenStore
         return $this->removeExpired($this->clock->now());
     }
 
-    private function read(#[\SensitiveParameter] string $secret, bool $consume): ?Token
-    {
+    private function read(
+        #[\SensitiveParameter] string $secret,
+        bool $consume = false,
+        ?int $extendBy = null,
+    ): ?Token {
         $hash = Secret::hash($secret);
         if ($hash === null) {
             return null;
         }
 
-        // A user-supplied clock may yield. Keep the lookup and removal together.
+        // Both now() and add() can suspend a fiber. Finish them before looking up the token.
         $now = $this->clock->now();
+        $extended = $extendBy === null ? null : self::endAfter($now, $extendBy);
+
         $token = $this->tokens[$hash] ?? null;
         if ($token === null) {
             return null;
@@ -103,9 +115,17 @@ final class InMemoryTokenStore implements TokenStore
         $expired = $token->expiresAt <= $now;
         if ($expired || $consume) {
             unset($this->tokens[$hash]);
+        } elseif ($extended !== null && $extended > $token->expiresAt) {
+            $token = $token->endingAt($extended);
+            $this->tokens[$hash] = $token;
         }
 
         return $expired ? null : $token->toToken();
+    }
+
+    private static function endAfter(\DateTimeImmutable $now, int $seconds): \DateTimeImmutable
+    {
+        return $now->add(new \DateInterval("PT{$seconds}S"));
     }
 
     private function removeExpired(\DateTimeImmutable $now): int

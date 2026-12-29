@@ -1,39 +1,37 @@
 # Solo Tokens
 
-Tokens for reset links, invitations and sessions: random secrets stored only as hashes, in Redis or in memory.
+Issue one-time links and renewable session tokens in PHP. A client receives a random secret. Redis or an in-memory store keeps its SHA-256 hash, the subject, optional data and the expiry.
 
 [![Latest Version on Packagist](https://img.shields.io/packagist/v/solophp/tokens.svg)](https://packagist.org/packages/solophp/tokens)
 [![PHP Version](https://img.shields.io/badge/PHP-8.3%2B-8892BF.svg)](https://php.net/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-## Features
-
-- **Only the hash is stored** — the secret goes into the link or the cookie, the store keeps its SHA-256. Whoever reads the store, a replica or a backup gets nothing they can sign in with.
-- **Single use that holds under load** — `consume()` finds and removes a token in one step, so two clicks on one reset link at the same moment cannot both pass. On Redis that step is one Lua script.
-- **Revoke one or all** — end one token, or every token issued for a subject, such as all sessions after a password change.
-- **Data travels with the token** — a small JSON-encodable array, such as an email address or a return URL, is stored with the token and comes back as it was issued.
-- **Garbage costs nothing** — a value `Secret::generate()` could not have made is refused before the store is asked.
-- **Secrets stay out of traces** — every parameter that carries a secret is marked `#[\SensitiveParameter]`.
-- **Failures are loud** — Redis errors, damaged records and unexpected replies raise `TokenStoreException`.
-- **In-memory twin** — `InMemoryTokenStore` passes the same contract tests as the Redis store and takes a PSR-20 clock, so tests can move time.
-- **The secret on its own** — when a token belongs in a row of your own, such as an invitation on an account, `Secret` makes and hashes it the same way.
+[Getting started](https://solophp.github.io/Tokens/guide/) · [API](https://solophp.github.io/Tokens/guide/api) · [Redis and failure handling](https://solophp.github.io/Tokens/guide/details) · [Changelog](CHANGELOG.md)
 
 ## Installation
 
 ```sh
-composer require solophp/tokens
+composer require "solophp/tokens:^2.0"
 ```
 
-Requires PHP 8.3+. For Redis, enable the `redis` PHP extension and pass a connected `Redis` client in its normal, immediate execution mode. The scripts read the Redis clock before writing, which needs Redis 5.0 or later; the integration suite uses Redis 7.4.
+Requires PHP 8.3+. Composer installs `psr/clock`. For `RedisTokenStore`, enable the `redis` PHP extension and use a single Redis server running 5.0 or later.
 
-## Documentation
+**Upgrading from 1.x** — The two built-in stores work with your existing calls and Redis data. Keep the same key prefix. Custom implementations of `TokenStore`, including decorators and test doubles, must add `extend(string $secret, int $ttlSeconds): ?Token`. See the [upgrade guide](https://solophp.github.io/Tokens/guide/#upgrade).
 
-**[Full Documentation](https://solophp.github.io/Tokens/)**
+## Choose an operation
 
-- [Getting Started](https://solophp.github.io/Tokens/guide/)
-- [API Reference](https://solophp.github.io/Tokens/guide/api)
-- [Storage on Redis](https://solophp.github.io/Tokens/guide/details#storage-on-redis)
-- [Damaged Records](https://solophp.github.io/Tokens/guide/details#damaged-records)
+| Method | Effect |
+|---|---|
+| `issue($subject, $ttlSeconds, $data = [])` | Store a token and return a new 64-character secret. |
+| `find($secret)` | Read the live token without changing its expiry. |
+| `extend($secret, $ttlSeconds)` | Keep the same secret and move the expiry forward if necessary. |
+| `consume($secret)` | Return and remove the token atomically. Only one concurrent request can consume it. |
+| `revoke($secret)` | End one token. A missing token is harmless. |
+| `revokeAll($subject)` | End all tokens for the subject in this store. |
+
+`find()`, `extend()` and `consume()` return a `Token` with `subject`, `data` and `expiresAt`, or `null` for a malformed secret or a missing, expired, consumed or revoked token. Store failures and damaged records raise `Solo\Tokens\Exception\TokenStoreException`.
+
+Use a nonempty subject and a lifetime of 1 to 2,147,483,647 seconds. The data must be a JSON-encodable array. Invalid arguments to `issue()` or an invalid lifetime passed to `extend()` raise `InvalidArgumentException`.
 
 ## Send a password-reset link
 
@@ -44,39 +42,53 @@ $redis = new Redis();
 $redis->connect('127.0.0.1', 6379);
 $resets = new RedisTokenStore($redis, 'app:password-reset:');
 
-// The form asks for a link. Links asked for earlier stop working.
 $resets->revokeAll($email);
 $secret = $resets->issue($email, ttlSeconds: 3600);
 $mailer->send($email, "https://example.com/reset?token={$secret}");
+```
 
-// The link comes back with a new password.
+Consume the token when the user submits a valid new password.
+
+```php
 $token = $resets->consume($submittedToken) ?? throw new InvalidResetLink();
 $users->setPassword($token->subject, $newPassword);
 ```
 
-`issue()` returns the secret and stores only its hash. `consume()` returns the token and removes it in the same step, so it works once. If setting the password fails after that, the link is spent and the person asks for a new one.
+The link is spent even if saving the password fails. Two overlapping `revokeAll()` and `issue()` pairs can issue two valid links. Each link still works only once.
 
-`revokeAll()` and `issue()` are two steps, not one. When two requests for the same address overlap, both new links can stay valid. Each still works once, and both went to the same inbox.
+## Renew a session on activity
 
-## Keep a session
+Use separate Redis prefixes for each purpose. A secret from the reset store must never open a session.
 
 ```php
 $sessions = new RedisTokenStore($redis, 'app:session:');
-
-$secret = $sessions->issue((string) $user->id, ttlSeconds: 30 * 86400);
-setcookie('session', $secret, ['httponly' => true, 'secure' => true, 'samesite' => 'Lax']);
-
-$userId = $sessions->find($_COOKIE['session'] ?? '')?->subject;
-
-$sessions->revoke($_COOKIE['session']);      // sign out here
-$sessions->revokeAll((string) $user->id);    // sign out everywhere
+$secret = $sessions->issue((string) $user->id, ttlSeconds: 1800);
+setcookie('session', $secret, [
+    'path' => '/',
+    'secure' => true,
+    'httponly' => true,
+    'samesite' => 'Lax',
+]);
 ```
 
-`find()` leaves the token usable. A token ends when its lifetime runs out, when it is consumed or when it is revoked.
+On a later request, let the application decide which actions count as activity. Background polling can use `find()`.
 
-Give each kind of token its own store: a prefix per kind on Redis, an instance per kind in memory. A store does not know what a token is for, so a reset link kept in the session store would open a session.
+```php
+$secret = $_COOKIE['session'] ?? '';
+$session = $isUserActivity
+    ? $sessions->extend($secret, ttlSeconds: 1800)
+    : $sessions->find($secret);
 
-## Keep a token in your own table
+if ($session === null) {
+    throw new SignInRequired();
+}
+```
+
+With a 30-minute idle period, activity at 10:20 moves a 10:30 expiry to 10:50. A shorter requested lifetime never shortens the token. A concurrent revocation cannot be undone by renewal.
+
+The application manages cookies, authorization and any absolute session limit. The [session example](https://solophp.github.io/Tokens/guide/#keep-a-session) covers sign-out and the distinction between browser and server expiry.
+
+## Use your own table
 
 ```php
 use Solo\Tokens\Secret;
@@ -86,54 +98,26 @@ $accounts->update($accountId, [
     'invitation_hash' => Secret::hash($secret),
     'invitation_expires_at' => new DateTimeImmutable('+72 hours'),
 ]);
-
-// Later, when the invitation link comes back:
-$hash = Secret::hash($submitted);
-$account = $hash === null ? null : $accounts->findOneBy(['invitation_hash' => $hash]);
 ```
 
-`Secret::hash()` returns `null` for anything `generate()` could not have made, so garbage never reaches the query. A plain SHA-256 is enough because a secret is at least 256 random bits: unlike a password, there is nothing to guess, so it needs neither a salt nor a slow hash. Expiry and single use are then yours to check, in the same transaction as the work they guard.
+`Secret::generate()` accepts 32 to 64 random bytes and returns lowercase hex. `Secret::hash($submitted)` returns the SHA-256 hash or `null` for an invalid secret. Check expiry and enforce single use in the same database transaction as the protected change.
 
-## API
+## Storage
 
-| Method | Behavior |
-|---|---|
-| `Secret::generate(int $bytes = 32): string` | Random bytes in lowercase hex, 32 to 64 bytes. |
-| `Secret::hash(string $secret): ?string` | SHA-256 in hex, or `null` when the value is not a secret `generate()` could have made. |
-| `issue(string $subject, int $ttlSeconds, array $data = []): string` | Stores a token for the subject and returns its secret. |
-| `find(string $secret): ?Token` | The live token, which stays usable, or `null`. |
-| `consume(string $secret): ?Token` | The live token, removed in the same step, or `null`. Of concurrent calls, one gets it. |
-| `revoke(string $secret): void` | Ends the token. A missing token is ignored. |
-| `revokeAll(string $subject): void` | Ends every token issued for the subject. |
-
-A `Token` carries `subject`, `data` and `expiresAt`. The subject must not be empty, the lifetime runs from `1` to `2_147_483_647` seconds and the data must encode as JSON; otherwise `issue()` throws `InvalidArgumentException` before storing anything. Data comes back from JSON: floats keep their zero fraction, and objects come back as arrays.
-
-## Storage and failures
-
-`RedisTokenStore` keeps a token at `$prefix . 'token:' . $hash`, a hash of its subject, data and end that expires with the token. `$prefix . 'subject:' . sha1($subject)` is a sorted set of the subject's tokens by their end, for `revokeAll()`: every `issue()` drops the ended ones, and the set expires with its longest token. Ends are taken from the Redis clock, so `expiresAt` is the moment Redis removes the token, whatever the delay before the reply arrives. When the client has `Redis::OPT_PREFIX` set, it comes before `$prefix`. Each operation is one Lua script that builds these keys itself, so the store needs a single Redis server, with or without replicas, not Redis Cluster. Use a connection outside `MULTI` and pipelines, without `OPT_SERIALIZER` or `OPT_COMPRESSION`: phpredis would apply them to the script arguments, so the store refuses such a connection.
-
-Keep the subject index alongside the token keys. Both `find()` and `consume()` check that the index contains the token with the same expiry. If Redis evicts the index, the remaining tokens count as damaged. This prevents a token from staying usable after `revokeAll()`. If you restrict Redis commands with ACLs, allow `EVAL` and the commands the scripts call: `TIME`, `TYPE`, `HMGET`, `HGET`, `HSET`, `PTTL`, `PEXPIREAT`, `DEL`, `ZADD`, `ZREM`, `ZRANGE`, `ZREMRANGEBYSCORE` and `ZSCORE`.
-
-A Redis command failure, a damaged record or an unexpected reply raises `Solo\Tokens\Exception\TokenStoreException`. `find()` reports a damaged token and leaves it, `consume()` removes it and then reports it, and `revoke()` removes it without an error. If phpredis throws `RedisException`, it is available via `getPrevious()`.
-
-`InMemoryTokenStore` keeps tokens per instance and periodically drops expired ones. A long-running process can call `purgeExpired()` to drop them immediately and get the number removed. Inject a PSR-20 clock to control expiry in tests.
-
-```php
-use Solo\Tokens\InMemoryTokenStore;
-
-$store = new InMemoryTokenStore($clock); // Omit the clock to use system time.
-```
+- **Redis** — Pass a connected phpredis client outside transactions and pipelines with serialization and compression disabled. A client `OPT_PREFIX` precedes the store prefix. Redis Cluster is unsupported. See [keys, permissions and atomicity](https://solophp.github.io/Tokens/guide/details#storage-on-redis).
+- **In memory** — Each `new Solo\Tokens\InMemoryTokenStore()` has independent state. Pass a PSR-20 clock to control time in tests. The store periodically removes expired records. `purgeExpired()` does so immediately and returns the count.
+- **Token data** — Both stores round-trip arrays through JSON. Objects become arrays. The subject and data are readable in Redis. Keep credentials out of both fields.
 
 ## Development
 
-Run the full suite, including Redis and the concurrent-process test, with Docker Compose.
+Run the checks in Docker with an isolated Redis server.
 
 ```sh
 docker compose -f compose.test.yaml --profile test run --build --rm tests
 docker compose -f compose.test.yaml --profile test down --volumes
 ```
 
-With a local PHP installation, `composer test` validates the package, checks PSR-12, runs PHPStan at maximum level and runs the unit suite. Redis store unit tests require the `redis` extension. To run the integration suite, point it at a disposable Redis server.
+For a local run, use a **dedicated, disposable Redis 7.4 server** with `maxmemory-policy noeviction`. The integration tests create temporary ACL users and briefly change the server-wide memory limit. They need permission to run `ACL` and `CONFIG`. These permissions are only for the tests.
 
 ```sh
 composer install
@@ -141,6 +125,8 @@ composer test
 REDIS_TEST_HOST=127.0.0.1 REDIS_TEST_PORT=6379 composer test-integration
 ```
 
+`composer test` validates the package, checks PSR-12, runs PHPStan at maximum level and executes the unit suite. Enable phpredis for the Redis tests. To build the documentation, run `npm ci` and `npm run build` in `docs/` with Node.js 22.12 or later.
+
 ## License
 
-MIT. See [LICENSE](LICENSE) and the [changelog](CHANGELOG.md).
+[MIT](LICENSE)

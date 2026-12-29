@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 
 const description = 'Tokens for reset links, invitations and sessions: random secrets stored only as hashes, in Redis or in memory.'
 const changelog = readFileSync(new URL('../../CHANGELOG.md', import.meta.url), 'utf8')
-const version = changelog.match(/^## (\d+\.\d+\.\d+) — /m)?.[1]
+const version = changelog.match(/^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$/m)?.[1]
 if (!version) {
   throw new Error('No released version found in CHANGELOG.md')
 }
@@ -34,9 +34,10 @@ export default defineConfig({
 
     sidebar: [
       {
-        text: 'Solo Tokens · 1.0',
+        text: 'Solo Tokens · 2.0',
         items: [
           { text: 'Getting started', link: '/guide/' },
+          { text: 'Upgrading from 1.x', link: '/guide/#upgrade' },
           { text: 'API reference', link: '/guide/api' },
           { text: 'Behavior in detail', link: '/guide/details' },
         ],

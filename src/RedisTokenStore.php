@@ -10,10 +10,10 @@ use Solo\Tokens\Internal\RedisScripts;
 use Solo\Tokens\Internal\TokenRecord;
 
 /**
- * Tokens in Redis through phpredis, each operation one Lua script on the Redis clock. A token lives at
+ * Tokens in Redis through phpredis, each change one Lua script on the Redis clock. A token lives at
  * `$prefix . 'token:' . hash` and expires with itself; `$prefix . 'subject:' . sha1(subject)` lists the
- * subject's tokens for revokeAll() and drops the expired ones on every issue. The client's OPT_PREFIX
- * comes before `$prefix`.
+ * subject's tokens for revokeAll() and drops the expired ones whenever a token is issued or gets a later
+ * end. The client's OPT_PREFIX comes before `$prefix`.
  */
 final readonly class RedisTokenStore implements TokenStore
 {
@@ -37,13 +37,45 @@ final readonly class RedisTokenStore implements TokenStore
     #[\Override]
     public function find(#[\SensitiveParameter] string $secret): ?Token
     {
-        return $this->read('find', RedisScripts::FIND, $secret);
+        $hash = Secret::hash($secret);
+
+        return $hash === null ? null : $this->read('find', RedisScripts::FIND, $hash)?->toToken();
+    }
+
+    #[\Override]
+    public function extend(#[\SensitiveParameter] string $secret, int $ttlSeconds): ?Token
+    {
+        Arguments::lifetime($ttlSeconds);
+
+        $hash = Secret::hash($secret);
+        if ($hash === null) {
+            return null;
+        }
+
+        $record = $this->read('find', RedisScripts::FIND, $hash);
+        if ($record === null) {
+            return null;
+        }
+
+        // Decode once in PHP. Redis checks the same bytes and the current expiry before writing.
+        $token = $record->toToken();
+        $reply = $this->evaluate('extend', RedisScripts::EXTEND, [$hash, $ttlSeconds, $token->subject, $record->json]);
+        if ($reply === []) {
+            return null;
+        }
+        if (!array_is_list($reply) || count($reply) !== 1 || !is_int($reply[0]) || $reply[0] < 1) {
+            throw new TokenStoreException('Unexpected reply from the extend script');
+        }
+
+        return new Token($token->subject, $token->data, $this->expiresAt($reply[0]));
     }
 
     #[\Override]
     public function consume(#[\SensitiveParameter] string $secret): ?Token
     {
-        return $this->read('consume', RedisScripts::CONSUME, $secret);
+        $hash = Secret::hash($secret);
+
+        return $hash === null ? null : $this->read('consume', RedisScripts::CONSUME, $hash)?->toToken();
     }
 
     #[\Override]
@@ -63,13 +95,8 @@ final readonly class RedisTokenStore implements TokenStore
         $this->expectNothing('revokeAll', RedisScripts::REVOKE_ALL, [$subject]);
     }
 
-    private function read(string $operation, string $script, #[\SensitiveParameter] string $secret): ?Token
+    private function read(string $operation, string $script, string $hash): ?TokenRecord
     {
-        $hash = Secret::hash($secret);
-        if ($hash === null) {
-            return null;
-        }
-
         $reply = $this->evaluate($operation, $script, [$hash]);
         if ($reply === []) {
             return null;
@@ -85,7 +112,7 @@ final readonly class RedisTokenStore implements TokenStore
             throw new TokenStoreException("Unexpected reply from the {$operation} script");
         }
 
-        return (new TokenRecord($reply[0], $reply[1], $this->expiresAt($reply[2])))->toToken();
+        return new TokenRecord($reply[0], $reply[1], $this->expiresAt($reply[2]));
     }
 
     /** @param list<int|string> $args */

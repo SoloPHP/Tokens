@@ -110,6 +110,16 @@ final class RedisTokenStoreFailureTest extends TestCase
         yield 'data a JSON string' => [['user-1', '"text"', 1000]];
     }
 
+    public function testAnUnexpectedExtensionReplyIsReported(): void
+    {
+        $redis = $this->redis();
+        $redis->method('eval')->willReturn(['user-1', '[]', 1000], ['invalid expiry']);
+
+        $this->expectException(TokenStoreException::class);
+
+        (new RedisTokenStore($redis, 'test:'))->extend(Secret::generate(), 60);
+    }
+
     public function testAnUnexpectedWriteReplyIsReported(): void
     {
         $redis = $this->redis();

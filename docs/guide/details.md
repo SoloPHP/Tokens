@@ -1,63 +1,94 @@
 # Behavior in detail
 
-This page explains how the stores keep their promises and where their limits are.
+## What a store owns
 
-## Design decisions
+The client receives a random secret. The store indexes the token by the secret's SHA-256 hash and keeps its subject, JSON data and expiry. Anyone who can read the stored values can read the subject and the data. Keep passwords, raw tokens and other credentials out of those fields.
 
-- **Only the hash is stored.** A secret is at least 256 random bits, so its SHA-256 is all a store needs to find it again, and reading the store gives nobody a usable token. Unlike a password, a secret cannot be guessed, so it needs neither a salt nor a slow hash.
-- **One store per kind of token.** A store has no notion of purpose. Separate stores keep a reset link from opening a session.
-- **The subject is yours.** A store never interprets it: an email address, a user id or anything else that tokens are revoked by.
-- **No database store.** Tables differ from one application to the next. An application that keeps tokens in its own rows uses `Secret` and checks expiry and single use in its own transaction.
+A store handles one purpose. Separate reset links, invitations and sessions by Redis prefix or in-memory instance. The application chooses a subject and uses it consistently for issuance and revocation. The store treats a subject as an opaque, nonempty string.
 
 ## Storage on Redis
 
-`RedisTokenStore` uses two kinds of keys under its prefix:
+`RedisTokenStore` uses two kinds of keys. The effective prefix combines the client's `Redis::OPT_PREFIX` with the prefix passed to the store.
 
-| Key | Type | Holds | Expires |
+| Key | Type | Contents | Expiry |
 |---|---|---|---|
-| `{prefix}token:{sha256 of the secret}` | hash | `subject`, `data` (JSON), `expires` (Unix milliseconds) | with the token |
-| `{prefix}subject:{sha1 of the subject}` | sorted set | hashes of the subject's tokens, scored by their end | with the subject's longest token |
+| `{prefix}token:{sha256 of the secret}` | Hash | `subject`, `data` and `expires` in Unix milliseconds | Token expiry |
+| `{prefix}subject:{sha1 of the subject}` | Sorted set | Secret hashes scored by expiry | Latest expiry for this subject |
 
-When the client has `OPT_PREFIX` set, it comes before `{prefix}`. The secret itself appears in no key and no value.
+`issue()` removes expired index entries. An `extend()` that moves the expiry forward also removes expired entries, updates the token and its score, and sets the expiry of both keys. A shorter renewal leaves the index untouched.
 
-Every `issue()` removes expired entries from the sorted set. When `consume()` or `revoke()` removes a token, the set's expiry follows the longest remaining token. Redis deletes the set when it becomes empty.
+When `consume()` or `revoke()` removes a token, the index expires with the longest remaining token. Redis removes the index when it becomes empty.
 
-`find()` and `consume()` check the token's expiry against its score in the subject's set. If Redis evicts that set, `revokeAll()` can no longer locate the old token keys. The store rejects those tokens even if a later `issue()` creates a new set for the same subject. During `revokeAll()`, the script checks each token's subject before deleting it, so a stray entry in one set cannot revoke another subject's token.
+`find()`, `extend()` and `consume()` check that the subject index contains the token with the same expiry. If Redis evicts an index, the old tokens are rejected even if another `issue()` later creates a new index. During `revokeAll()` the script checks each token's subject so a stray entry cannot revoke a different subject's token.
 
-If your Redis ACL restricts commands, allow `EVAL` along with `TIME`, `TYPE`, `HMGET`, `HGET`, `HSET`, `PTTL`, `PEXPIREAT`, `DEL`, `ZADD`, `ZREM`, `ZRANGE`, `ZREMRANGEBYSCORE` and `ZSCORE`. Grant access to both token and subject index keys under the store's effective prefix.
+### Deployment and permissions
 
-The Lua scripts build these keys themselves: `consume()` learns the subject's set only from the token. That is why the store needs a single Redis server, with or without replicas, and not Redis Cluster.
+Use a connected phpredis client on a single Redis 5.0+ server, optionally with replicas. The scripts derive keys from stored subjects at runtime. Redis Cluster is unsupported. Use a connection outside `MULTI` and pipelines with `OPT_SERIALIZER` and `OPT_COMPRESSION` disabled.
+
+If you restrict commands with ACLs, grant access to the token and subject keys for the effective prefix. The full store uses the following commands.
+
+| Purpose | Commands |
+|---|---|
+| Scripts and time | `EVAL`, `TIME` |
+| Read and validate | `TYPE`, `HMGET`, `HGET`, `PTTL`, `ZSCORE`, `ZRANGE` |
+| Change records and indexes | `HSET`, `PEXPIREAT`, `ZADD`, `ZREM`, `ZREMRANGEBYSCORE`, `DEL` |
+
+The application does not need `ACL` or `CONFIG` administration privileges.
 
 ## Atomicity
 
-Each operation is one Lua script, and Redis runs a script without interleaving other commands. `consume()` reads the token and deletes it in that one script, so of concurrent callers exactly one gets it; the test suite starts 20 processes on one token and counts one success. `issue()` writes the token and its place in the subject's set in one script too.
+Redis runs each [Lua script](https://redis.io/docs/latest/develop/programmability/eval-intro/) without interleaving other clients' commands. `consume()` reads and removes the token in one script. A concurrent consumer can only see the token before removal or find it gone.
 
-`revokeAll()` followed by `issue()` is two scripts. Two overlapping pairs for the same subject can leave both new tokens valid.
+A successful `extend()` makes two Redis calls.
+
+1. Read the live record. PHP decodes its JSON using the same rules as `find()`.
+2. In one script, recheck the token's existence, expiry and index entry. Compare its subject and raw JSON with the record validated in step 1. Only then can the script move the expiry forward.
+
+If another client changes the subject or data between calls, renewal fails with `TokenStoreException`. Concurrent changes to the expiry are allowed. The script keeps the later expiry.
+
+| Event between the two calls | Result of `extend()` |
+|---|---|
+| The token expires or another request revokes or consumes it | `null` |
+| Another request extends it further | The token with the later expiry |
+| The index entry disappears while the token is still live | `TokenStoreException` |
+| The stored data changes | `TokenStoreException` |
+
+Revocation after the update still removes the token. A returned `Token` describes the record at the time of the operation. It cannot guarantee that the token is still valid when the response reaches the client.
+
+`revokeAll()` followed by `issue()` is a pair of operations. Two overlapping pairs for the same subject can leave both new tokens valid.
 
 ## Expiry and time
 
-On Redis, `issue()` reads the Redis clock, stores the end in the token and sets the key to expire at that same moment. `find()` and `consume()` return that stored end, so `expiresAt` is the moment Redis removes the token, however long the reply takes to arrive. A token whose end has passed is treated as gone, even in the millisecond before Redis deletes its key.
+The lifetime is measured from the store's current time. `extend()` never adds the requested lifetime to the old expiry. A token is expired as soon as the store's clock reaches `expiresAt`.
 
-In memory, the store's PSR-20 clock decides. A token ends when the clock reaches `expiresAt`. Lifetimes are elapsed time: one that crosses a daylight-saving change neither gains nor loses an hour.
+Redis uses server time and sets an absolute expiry on the token key. The returned timestamp is independent of network delay. A record past its deadline is treated as gone even if Redis has yet to delete the key.
+
+In memory, the PSR-20 clock decides. Lifetimes count elapsed seconds across daylight-saving changes. Each store instance keeps its own records. Long-running processes can use `purgeExpired()` to free expired entries between the periodic sweeps triggered by `issue()`.
 
 ## Data
 
-Data is encoded with `JSON_PRESERVE_ZERO_FRACTION`, so `1.0` comes back as a float, and decoded into arrays, so objects come back as arrays. Values nested more than 512 levels deep are refused by `issue()`, because they could not be read back. Both stores go through the same JSON, so a test on the in-memory store sees what production sees.
+Both stores use JSON with `JSON_PRESERVE_ZERO_FRACTION`, so `1.0` stays a float. Objects come back as arrays. `issue()` rejects invalid UTF-8, unsupported values and data nested more than 512 levels deep.
 
 ## Damaged records
 
-A record is damaged if its key holds the wrong Redis type, a field is missing, the subject is empty, the expiry is malformed, the key never expires or its data cannot be decoded into an array. A live token is also damaged if its subject index has the wrong Redis type, lacks the token's entry or records a different expiry.
+A record is damaged if its key has the wrong Redis type, a field is missing, the subject is empty, the expiry is malformed, the token key never expires or the data cannot be decoded into an array. A live token also needs a valid subject index entry with a matching expiry.
 
-| Operation | Damaged record |
+| Operation | Effect on a damaged record |
 |---|---|
-| `find()` | throws `TokenStoreException`, the record stays |
-| `consume()` | removes the record, then throws `TokenStoreException` |
-| `revoke()` | removes the record, no exception |
+| `find()`, `extend()` | Throw `TokenStoreException` and leave the record and its expiry in place. |
+| `consume()` | Remove the record, then throw `TokenStoreException`. |
+| `revoke()` | Remove the record without an error for the damage itself. |
 
 ## Failures
 
-A Redis command failure, a refused connection mode or an unexpected reply raises `TokenStoreException`, with phpredis's `RedisException` as its previous exception when there was one. The caller decides what an outage means: a session check might treat it as signed out, a reset form as "try again later".
+Use `null` to handle an absent token. Handle `TokenStoreException` separately for a damaged record, a refused client mode, an unexpected reply or a failed Redis operation. When phpredis throws `RedisException`, the exception is available through `getPrevious()`.
+
+A Redis script does not roll back earlier writes after a command fails. On Redis 7+, renewal [checks permissions](https://redis.io/docs/latest/develop/programmability/lua-api/) before changing either expiry. Older Redis versions probe writes with the existing values. A denied renewal command leaves the token and its key deadlines unchanged.
+
+A lost response is different. The server may already have applied the operation. For example, a caller that loses the response to `consume()` cannot assume the link is still usable. Deny access when a session cannot be verified, and report sign-out as complete only after the store confirms revocation.
 
 ## Testing
 
-The package runs one contract test suite against both stores. The Redis suite also covers stored hashes, key expiry against the Redis clock, the subject index dropping ended tokens, every kind of damaged record, the client key prefix and 20 processes consuming one token at once. CI runs it on PHP 8.3, 8.4 and 8.5 with Redis 7.4.
+Both stores share a contract suite. The Redis tests cover real key expiries, damaged records, command permissions, concurrent consumption and concurrent renewal during revocation. CI runs the suite on PHP 8.3, 8.4 and 8.5 with Redis 7.4.
+
+Use a disposable Redis server with `maxmemory-policy noeviction` for integration tests. They briefly adjust the global memory limit and create temporary ACL users. The [repository's development instructions](https://github.com/SoloPHP/Tokens#development) include a Docker Compose setup.

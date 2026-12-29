@@ -116,6 +116,32 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $this->assertGreaterThan(199_000, $this->redis->pttl($index));
     }
 
+    public function testExtendingMovesTheTokenKeyAndItsIndexTogether(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 60);
+
+        $token = $store->extend($secret, 600);
+
+        $this->assertNotNull($token);
+        $end = (int) $token->expiresAt->format('Uv');
+        $this->assertSame($end, $this->expireTime($this->tokenKey($secret)));
+        $this->assertSame($end, $this->expireTime($this->indexKey('user-1')));
+        $this->assertSame([Secret::hash($secret) => (float) $end], $this->indexScores('user-1'));
+    }
+
+    public function testExtendingAShorterTokenKeepsTheIndexUntilTheLongestOne(): void
+    {
+        $store = $this->store();
+        $longest = $store->issue('user-1', 1200);
+        $store->extend($store->issue('user-1', 60), 600);
+
+        $this->assertSame(
+            $this->expireTime($this->tokenKey($longest)),
+            $this->expireTime($this->indexKey('user-1')),
+        );
+    }
+
     public function testRemovingTheLongestTokenShortensTheIndexLifetime(): void
     {
         $store = $this->store();
@@ -160,6 +186,127 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $this->assertNotNull($store->find($secret));
     }
 
+    /** @param list<string> $denied */
+    #[DataProvider('deniedExtensionCommands')]
+    public function testAFailedExtensionLeavesTheTokenAsItWas(array $denied): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 600);
+        $token = $store->find($secret);
+        $before = $this->deadlines($secret);
+        $user = 'solo-tokens-test-' . bin2hex(random_bytes(6));
+        $this->redis->rawCommand('ACL', 'SETUSER', $user, 'on', '>pass', '~*', '&*', '+@all', ...$denied);
+
+        try {
+            $restricted = new \Redis();
+            $restricted->connect($this->host, $this->port);
+            $restricted->auth([$user, 'pass']);
+            $this->assertStoreFails(
+                fn() => (new RedisTokenStore($restricted, $this->prefix))->extend($secret, 1200),
+                'A refused command should be reported',
+            );
+        } finally {
+            $this->redis->rawCommand('ACL', 'DELUSER', $user);
+        }
+
+        $this->assertEquals($token, $store->find($secret));
+        $this->assertSame($before, $this->deadlines($secret));
+        $this->assertNotNull($store->extend($secret, 1200));
+    }
+
+    /** @return iterable<string, array{list<string>}> */
+    public static function deniedExtensionCommands(): iterable
+    {
+        yield 'key expiry' => [['-pexpireat']];
+        yield 'token key expiry only' => [['-pexpireat', '(+pexpireat ~*:subject:*)']];
+        yield 'index key expiry only' => [['-pexpireat', '(+pexpireat ~*:token:*)']];
+        yield 'token record' => [['-hset']];
+        yield 'subject index' => [['-zadd']];
+        yield 'index cleanup' => [['-zremrangebyscore']];
+    }
+
+    /** @return array{expires: string, scores: array<mixed>, token: int, index: int} */
+    private function deadlines(#[\SensitiveParameter] string $secret): array
+    {
+        $key = $this->tokenKey($secret);
+        $expires = $this->redis->hGet($key, 'expires');
+        $this->assertIsString($expires);
+
+        return [
+            'expires' => $expires,
+            'scores' => $this->indexScores('user-1'),
+            'token' => $this->expireTime($key),
+            'index' => $this->expireTime($this->indexKey('user-1')),
+        ];
+    }
+
+    public function testARedisOutOfMemoryStillExtends(): void
+    {
+        if ($this->serverSetting('maxmemory-policy') !== 'noeviction') {
+            $this->markTestSkipped('This test needs maxmemory-policy noeviction: any other could evict foreign keys');
+        }
+        $store = $this->store();
+        $secret = $store->issue('user-1', 60);
+        $limit = $this->serverSetting('maxmemory');
+        try {
+            $this->assertTrue($this->redis->config('SET', 'maxmemory', '1'));
+            $token = $store->extend($secret, 600);
+        } finally {
+            $this->assertTrue($this->redis->config('SET', 'maxmemory', $limit));
+        }
+
+        $this->assertNotNull($token);
+        $this->assertExpiresIn(600, $token);
+        $this->assertEquals($token, $store->find($secret));
+    }
+
+    #[DataProvider('invalidStoredData')]
+    public function testExtendingUnreadableDataPreservesAllDeadlines(string $data): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 60);
+        $this->redis->hSet($this->tokenKey($secret), 'data', $data);
+        $before = $this->deadlines($secret);
+
+        $this->assertStoreFails(fn() => $store->extend($secret, 600), 'Unreadable token data must be reported');
+
+        $this->assertSame($before, $this->deadlines($secret));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function invalidStoredData(): iterable
+    {
+        yield 'invalid JSON' => ['{'];
+        yield 'JSON only Redis can read' => ["[\"\xB1\"]"];
+        yield 'JSON scalar' => ['false'];
+    }
+
+    public function testDataDamagedAfterValidationCannotBeExtended(): void
+    {
+        $secret = $this->store()->issue('user-1', 60);
+        $key = $this->tokenKey($secret);
+        $before = $this->deadlines($secret);
+
+        // Run both scripts on Redis, inserting a write between the read and the extension.
+        $client = $this->createStub(\Redis::class);
+        $client->method('getMode')->willReturn(\Redis::ATOMIC);
+        $client->method('getOption')->willReturnCallback($this->redis->getOption(...));
+        $client->method('eval')->willReturnCallback(function (string $script, array $args) use ($key): mixed {
+            static $first = true;
+            $reply = $this->redis->eval($script, $args);
+            if ($first) {
+                $first = false;
+                $this->redis->hSet($key, 'data', '{');
+            }
+
+            return $reply;
+        });
+        $store = new RedisTokenStore($client, $this->prefix);
+        $this->assertStoreFails(fn() => $store->extend($secret, 600), 'The data changed during extension');
+
+        $this->assertSame($before, $this->deadlines($secret));
+    }
+
     public function testConsumingATokenWithAWrongTypeIndexRemovesOnlyTheToken(): void
     {
         $store = $this->store();
@@ -168,6 +315,7 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $this->redis->set($index, 'wrong type');
 
         $this->assertStoreFails(fn() => $store->find($secret), 'find() should report the damaged index');
+        $this->assertStoreFails(fn() => $store->extend($secret, 1200), 'extend() should report the damaged index');
         $this->assertSame(1, $this->redis->exists($this->tokenKey($secret)));
         $this->assertStoreFails(fn() => $store->consume($secret), 'consume() should report the damaged index');
         $this->assertSame(0, $this->redis->exists($this->tokenKey($secret)));
@@ -183,6 +331,8 @@ final class RedisTokenStoreTest extends TokenStoreContract
         $fresh = $store->issue('user-1', 600);
 
         $this->assertStoreFails(fn() => $store->find($secret), 'An unindexed token should be reported');
+        $this->assertStoreFails(fn() => $store->extend($secret, 1200), 'An unindexed token should be reported');
+        $this->assertStoreFails(fn() => $store->find($secret), 'extend() must not index the token again');
         $this->assertSame(1, $this->redis->exists($this->tokenKey($secret)));
 
         $this->assertStoreFails(fn() => $store->consume($secret), 'An unindexed token should be reported');
@@ -250,6 +400,21 @@ final class RedisTokenStoreTest extends TokenStoreContract
 
         $this->assertSame([Secret::hash($kept), Secret::hash($live)], $this->redis->zRange($index, 0, -1));
         $this->assertSame($this->expireTime($this->tokenKey($live)), $this->expireTime($index));
+    }
+
+    public function testExpiredTokensLeaveTheSubjectIndexOnAnExtension(): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 60);
+        $ended = Secret::hash(Secret::generate());
+        $this->redis->zAdd($this->indexKey('user-1'), $this->redisNow() - 1, $ended);
+
+        $before = $this->indexScores('user-1');
+        $this->assertNotNull($store->extend($secret, 5));
+        $this->assertSame($before, $this->indexScores('user-1'));
+
+        $store->extend($secret, 600);
+        $this->assertSame([Secret::hash($secret)], $this->redis->zRange($this->indexKey('user-1'), 0, -1));
     }
 
     public function testExpiresAtIsTheMomentRedisEndsTheToken(): void
@@ -325,6 +490,9 @@ final class RedisTokenStoreTest extends TokenStoreContract
 
         $this->assertStoreFails(fn() => $this->store()->find($secret), 'find() should report the damaged record');
         $this->assertSame(1, $this->redis->exists($key), 'find() leaves it');
+
+        $this->assertStoreFails(fn() => $this->store()->extend($secret, 60), 'extend() should report the damage');
+        $this->assertSame(1, $this->redis->exists($key), 'extend() leaves it');
 
         $this->assertStoreFails(fn() => $this->store()->consume($secret), 'consume() should report the damaged record');
         $this->assertSame(0, $this->redis->exists($key), 'consume() removes it');
@@ -404,35 +572,92 @@ final class RedisTokenStoreTest extends TokenStoreContract
     public function testConcurrentConsumersGetTheTokenOnce(): void
     {
         $secret = $this->store()->issue('user-1', 600);
-        $startAt = sprintf('%.6F', microtime(true) + 0.5);
-
-        $processes = [];
-        $pipes = [];
-        for ($i = 0; $i < 20; $i++) {
-            $command = [
-                PHP_BINARY,
-                dirname(__DIR__) . '/Support/consume.php',
-                $this->host,
-                (string) $this->port,
-                $this->prefix,
-                $secret,
-                $startAt,
-            ];
-            $processes[$i] = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes[$i]);
-        }
+        $workers = $this->startWorkers(20, 'consume.php', $secret, microtime(true) + 0.5);
 
         $consumed = 0;
-        foreach ($processes as $i => $process) {
-            $this->assertIsResource($process);
-            $output = (string) stream_get_contents($pipes[$i][1]);
-            $errors = (string) stream_get_contents($pipes[$i][2]);
-            fclose($pipes[$i][1]);
-            fclose($pipes[$i][2]);
-            $this->assertSame(0, proc_close($process), $errors);
-            $consumed += (int) $output;
+        foreach ($workers as $worker) {
+            $consumed += $this->workerResult($worker);
         }
 
         $this->assertSame(1, $consumed);
+    }
+
+    #[DataProvider('endings')]
+    public function testConcurrentExtensionsNeverReviveAnEndedToken(string $ending): void
+    {
+        $store = $this->store();
+        $secret = $store->issue('user-1', 600);
+        $startAt = microtime(true) + 0.5;
+        $endAt = $startAt + 0.3;
+        $stopAt = $startAt + 0.6;
+        $workers = $this->startWorkers(8, 'extend.php', $secret, $startAt, $stopAt);
+
+        time_sleep_until($endAt);
+        match ($ending) {
+            'revoke' => $store->revoke($secret),
+            'revokeAll' => $store->revokeAll('user-1'),
+            default => $this->assertNotNull($store->consume($secret)),
+        };
+
+        foreach ($workers as $worker) {
+            $extensions = $this->workerResult($worker);
+            $this->assertGreaterThan(0, $extensions, 'Every process should extend the token before it ends');
+        }
+
+        $this->assertNull($store->find($secret));
+        $this->assertSame([], $this->keys('*'));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function endings(): iterable
+    {
+        yield 'revoked' => ['revoke'];
+        yield 'revoked with all of its subject' => ['revokeAll'];
+        yield 'consumed' => ['consume'];
+    }
+
+    /** @return list<array{resource|false, array<int, resource>}> */
+    private function startWorkers(
+        int $count,
+        string $script,
+        #[\SensitiveParameter] string $secret,
+        float $startAt,
+        ?float $stopAt = null,
+    ): array {
+        $command = [
+            PHP_BINARY,
+            dirname(__DIR__) . '/Support/' . $script,
+            $this->host,
+            (string) $this->port,
+            $this->prefix,
+            $secret,
+            sprintf('%.6F', $startAt),
+        ];
+        if ($stopAt !== null) {
+            $command[] = sprintf('%.6F', $stopAt);
+        }
+
+        $workers = [];
+        for ($i = 0; $i < $count; $i++) {
+            $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            $workers[] = [$process, $pipes];
+        }
+
+        return $workers;
+    }
+
+    /** @param array{resource|false, array<int, resource>} $worker */
+    private function workerResult(array $worker): int
+    {
+        [$process, $pipes] = $worker;
+        $this->assertIsResource($process);
+        $output = (string) stream_get_contents($pipes[1]);
+        $errors = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $this->assertSame(0, proc_close($process), $errors);
+
+        return (int) $output;
     }
 
     /** @param \Closure(): mixed $operation */
@@ -455,6 +680,24 @@ final class RedisTokenStoreTest extends TokenStoreContract
     private function indexKey(string $subject): string
     {
         return $this->prefix . 'subject:' . sha1($subject);
+    }
+
+    /** @return array<mixed> */
+    private function indexScores(string $subject): array
+    {
+        $scores = $this->redis->zRange($this->indexKey($subject), 0, -1, true);
+        $this->assertIsArray($scores);
+
+        return $scores;
+    }
+
+    private function serverSetting(string $name): string
+    {
+        $config = $this->redis->config('GET', $name);
+        $value = is_array($config) ? $config[$name] ?? null : null;
+        $this->assertIsString($value);
+
+        return $value;
     }
 
     private function redisNow(): int

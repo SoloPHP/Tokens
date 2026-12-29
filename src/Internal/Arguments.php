@@ -19,7 +19,11 @@ final class Arguments
     public static function issue(string $subject, int $ttlSeconds): void
     {
         self::subject($subject);
+        self::lifetime($ttlSeconds);
+    }
 
+    public static function lifetime(int $ttlSeconds): void
+    {
         if ($ttlSeconds < 1 || $ttlSeconds > self::MAX_TTL) {
             throw new \InvalidArgumentException(
                 'The lifetime must be between 1 and ' . self::MAX_TTL . " seconds, {$ttlSeconds} given",

@@ -30,6 +30,16 @@ interface TokenStore
     public function find(#[\SensitiveParameter] string $secret): ?Token;
 
     /**
+     * Atomically extend a live token to the later of its current expiry and now plus $ttlSeconds.
+     * Return the token with that expiry, keeping its secret, subject and data unchanged.
+     * A missing, expired, consumed or revoked token returns null. A damaged record keeps its expiry.
+     *
+     * @throws \InvalidArgumentException for a lifetime outside 1 to 2_147_483_647 seconds
+     * @throws TokenStoreException when the store fails or the token's record is damaged
+     */
+    public function extend(#[\SensitiveParameter] string $secret, int $ttlSeconds): ?Token;
+
+    /**
      * The live token behind $secret, removed in the same step: of concurrent calls, one gets it.
      * A token whose record is damaged is removed as well, then reported.
      *

@@ -17,7 +17,7 @@ final readonly class TokenRecord
 
     public function __construct(
         public string $subject,
-        private string $json,
+        public string $json,
         public \DateTimeImmutable $expiresAt,
     ) {
     }
@@ -30,6 +30,11 @@ final readonly class TokenRecord
         } catch (\JsonException $e) {
             throw new \InvalidArgumentException("The token data cannot be encoded as JSON: {$e->getMessage()}", 0, $e);
         }
+    }
+
+    public function endingAt(\DateTimeImmutable $expiresAt): self
+    {
+        return new self($this->subject, $this->json, $expiresAt);
     }
 
     public function toToken(): Token

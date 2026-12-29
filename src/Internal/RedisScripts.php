@@ -120,6 +120,42 @@ final class RedisScripts
 
     public const string FIND = self::FETCH . self::RESULT;
 
+    public const string EXTEND = self::FETCH . self::LONGEST_EXPIRY . <<<'LUA'
+        -- Another extension may have moved the expiry. The subject and data must still match the read.
+        if damaged or subject ~= ARGV[4] or data ~= ARGV[5] then
+            return redis.error_reply('Invalid token record')
+        end
+        local extended = string.format('%.0f', now + tonumber(ARGV[3]) * 1000)
+        if tonumber(extended) <= tonumber(expires) then
+            return {tonumber(expires)}
+        end
+
+        local longest = longestExpiry(index)
+        local indexExpires = tonumber(longest) > tonumber(extended) and longest or extended
+        -- Redis does not roll back failed scripts. Check key-specific permissions before the first write.
+        if redis.acl_check_cmd and (
+            not redis.acl_check_cmd('PEXPIREAT', token, extended)
+            or not redis.acl_check_cmd('PEXPIREAT', index, indexExpires)
+            or not redis.acl_check_cmd('HSET', token, 'expires', extended)
+            or not redis.acl_check_cmd('ZADD', index, 'XX', extended, ARGV[2])
+        ) then
+            return redis.error_reply('NOPERM Missing permission to extend token')
+        end
+
+        -- Start with a removal so Redis can still extend an existing token at its memory limit.
+        redis.call('ZREMRANGEBYSCORE', index, '-inf', now)
+        if not redis.acl_check_cmd then
+            -- Before Redis 7, check write access with the old values. PEXPIREAT applies to both keys or neither.
+            redis.call('HSET', token, 'expires', expires)
+            redis.call('ZADD', index, 'XX', expires, ARGV[2])
+        end
+        redis.call('PEXPIREAT', index, indexExpires)
+        redis.call('PEXPIREAT', token, extended)
+        redis.call('HSET', token, 'expires', extended)
+        redis.call('ZADD', index, 'XX', extended, ARGV[2])
+        return {tonumber(extended)}
+        LUA;
+
     public const string CONSUME = self::FETCH . self::REMOVE . self::RESULT;
 
     public const string REVOKE = self::LOOKUP . <<<'LUA'

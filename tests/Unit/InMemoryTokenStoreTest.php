@@ -81,9 +81,9 @@ final class InMemoryTokenStoreTest extends TokenStoreContract
         $this->assertSame('123456', $token->expiresAt->format('u'));
     }
 
-    public function testAClockThatSuspendsCannotLetTwoConsumersTakeOneToken(): void
+    private static function suspendingClock(): ClockInterface
     {
-        $clock = new class implements ClockInterface {
+        return new class implements ClockInterface {
             public function now(): \DateTimeImmutable
             {
                 if (\Fiber::getCurrent() !== null) {
@@ -93,7 +93,11 @@ final class InMemoryTokenStoreTest extends TokenStoreContract
                 return new \DateTimeImmutable();
             }
         };
-        $store = new InMemoryTokenStore($clock);
+    }
+
+    public function testAClockThatSuspendsCannotLetTwoConsumersTakeOneToken(): void
+    {
+        $store = new InMemoryTokenStore(self::suspendingClock());
         $secret = $store->issue('user-1', 60);
         $consumer = new \Fiber(static fn() => $store->consume($secret));
 
@@ -102,6 +106,53 @@ final class InMemoryTokenStoreTest extends TokenStoreContract
         $consumer->resume();
 
         $this->assertNull($consumer->getReturn());
+    }
+
+    public function testAClockThatYieldsCannotLetAnExtensionReviveARevokedToken(): void
+    {
+        $store = new InMemoryTokenStore(self::suspendingClock());
+        $secret = $store->issue('user-1', 60);
+        $extension = new \Fiber(static fn() => $store->extend($secret, 600));
+
+        $extension->start();
+        $store->revokeAll('user-1');
+        $extension->resume();
+
+        $this->assertNull($extension->getReturn());
+        $this->assertNull($store->find($secret));
+    }
+
+    public function testRevokingDuringExpiryCalculationCannotRestoreTheToken(): void
+    {
+        // A PSR-20 clock can return a DateTimeImmutable subclass with a user-defined add().
+        $clock = new class implements ClockInterface {
+            public function now(): \DateTimeImmutable
+            {
+                return new class ('2026-01-01 00:00:00 UTC') extends \DateTimeImmutable {
+                    #[\Override]
+                    public function add(\DateInterval $interval): static
+                    {
+                        if (\Fiber::getCurrent() !== null) {
+                            \Fiber::suspend();
+                        }
+
+                        return parent::add($interval);
+                    }
+                };
+            }
+        };
+        $store = new InMemoryTokenStore($clock);
+        $secret = $store->issue('user-1', 60);
+        $extension = new \Fiber(static fn() => $store->extend($secret, 600));
+
+        $extension->start();
+        $store->revokeAll('user-1');
+        $this->assertNull($store->find($secret));
+        while ($extension->isSuspended()) {
+            $extension->resume();
+        }
+
+        $this->assertNull($store->find($secret));
     }
 
     public function testPurgingRemovesOnlyExpiredTokens(): void
